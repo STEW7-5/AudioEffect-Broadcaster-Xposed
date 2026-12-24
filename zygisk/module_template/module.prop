@@ -1,6 +1,6 @@
 id=voiceforge_zygisk
 name=VoiceForge Native Mic Engine (Zygisk)
-version=v3.2.1
-versionCode=34
+version=v3.3.0
+versionCode=35
 author=VoiceForge / STEW7-5
 description=Standalone pure-Zygisk voice changer & zero-leak mic DSP engine (Java AudioRecord JNI + AAudio + OpenSL ES + live memfd sync). No LSPosed required!

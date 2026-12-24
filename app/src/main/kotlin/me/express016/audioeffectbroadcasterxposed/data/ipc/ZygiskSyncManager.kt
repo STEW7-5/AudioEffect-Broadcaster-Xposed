@@ -1,18 +1,13 @@
 package me.express016.audioeffectbroadcasterxposed.data.ipc
 
-import android.content.Context
-import android.content.Intent
 import android.util.Base64
 import android.util.Log
-import me.express016.audioeffectbroadcasterxposed.ACTION_VOICE_CONFIG_UPDATED
-import me.express016.audioeffectbroadcasterxposed.APP_CACHE_LIVE_CONFIG
 import me.express016.audioeffectbroadcasterxposed.TAG
 import me.express016.audioeffectbroadcasterxposed.ZYGISK_CONFIG_BIN
 import me.express016.audioeffectbroadcasterxposed.ZYGISK_DATA_DIR
 import me.express016.audioeffectbroadcasterxposed.ZYGISK_MODULE_PROP
 import me.express016.audioeffectbroadcasterxposed.ZYGISK_TARGETS_TXT
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
-import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
@@ -24,36 +19,14 @@ data class ZygiskStatus(
 )
 
 /**
- * Synchronizes VoiceConfig safely across all layers:
- * 1. Atomic local cacheDir/vf_live.bin write.
- * 2. Payload-less ACTION_VOICE_CONFIG_UPDATED invalidation ping (no sensitive data leaked or spoofable!).
- * 3. Synchronized root atomic write to /data/adb/voiceforge/{config.bin,targets.txt} (0700 / 0600 perms).
+ * Pure-Zygisk root sync manager.
+ * Atomically writes /data/adb/voiceforge/{config.bin,targets.txt} (0700 / 0600 perms).
+ * The Zygisk companion daemon watches config.bin every 200ms and updates the sealed
+ * read-only memfd page shared directly with targeted apps in RAM.
  */
 object ZygiskSyncManager {
     private val pkgRegex = Regex("^[a-zA-Z0-9._]{1,255}$")
     private val rootSyncLock = Any()
-
-    fun broadcastLiveUpdate(context: Context, config: VoiceConfig) {
-        val packet = config.toPacketBytes()
-        try {
-            val dest = File(context.cacheDir, APP_CACHE_LIVE_CONFIG)
-            val tmp = File(context.cacheDir, "$APP_CACHE_LIVE_CONFIG.tmp")
-            tmp.writeBytes(packet)
-            if (!tmp.renameTo(dest)) {
-                dest.writeBytes(packet)
-                tmp.delete()
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed writing local cache config: ${t.message}")
-        }
-
-        // Security: payload-less invalidation ping — target hooks reload from LSPosed XSharedPreferences!
-        try {
-            context.sendBroadcast(Intent(ACTION_VOICE_CONFIG_UPDATED))
-        } catch (t: Throwable) {
-            Log.w(TAG, "Broadcast invalidation ping failed: ${t.message}")
-        }
-    }
 
     fun syncToZygiskRoot(
         config: VoiceConfig,
@@ -70,12 +43,12 @@ object ZygiskSyncManager {
         )
 
         val cmd = buildString {
-            append("mkdir -p '$ZYGISK_DATA_DIR' && chmod 700 '$ZYGISK_DATA_DIR' && ")
+            append("mkdir -p '$ZYGISK_DATA_DIR' && chown 0:0 '$ZYGISK_DATA_DIR' && chmod 700 '$ZYGISK_DATA_DIR' && ")
             append("printf '%s' '$b64' | base64 -d > '${ZYGISK_CONFIG_BIN}.tmp' && ")
-            append("chmod 600 '${ZYGISK_CONFIG_BIN}.tmp' && ")
+            append("chown 0:0 '${ZYGISK_CONFIG_BIN}.tmp' && chmod 600 '${ZYGISK_CONFIG_BIN}.tmp' && ")
             append("mv -f '${ZYGISK_CONFIG_BIN}.tmp' '$ZYGISK_CONFIG_BIN' && ")
             append("printf '%s' '$targetsB64' | base64 -d > '${ZYGISK_TARGETS_TXT}.tmp' && ")
-            append("chmod 600 '${ZYGISK_TARGETS_TXT}.tmp' && ")
+            append("chown 0:0 '${ZYGISK_TARGETS_TXT}.tmp' && chmod 600 '${ZYGISK_TARGETS_TXT}.tmp' && ")
             append("mv -f '${ZYGISK_TARGETS_TXT}.tmp' '$ZYGISK_TARGETS_TXT'")
             append(" || (rm -f '${ZYGISK_CONFIG_BIN}.tmp' '${ZYGISK_TARGETS_TXT}.tmp'; exit 1)")
         }
@@ -108,7 +81,6 @@ object ZygiskSyncManager {
             val proc = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
-            // Drain stream concurrently before waitFor() to prevent pipe buffer deadlock!
             val buf = StringBuilder()
             val reader = thread(isDaemon = true) {
                 try {

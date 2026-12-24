@@ -18,13 +18,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://api.xposed.info/") {
-            content {
-                includeGroup("de.robv.android.xposed")
-            }
-        }
     }
 }
 
-rootProject.name = "AudioEffect Broadcaster Xposed"
+rootProject.name = "VoiceForge Pure Zygisk"
 include(":app")

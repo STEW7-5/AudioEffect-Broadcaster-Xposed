@@ -2,7 +2,6 @@
 agp = "9.0.0"
 kotlin = "2.3.0"
 coreKtx = "1.17.0"
-xposed = '82'
 junit = "4.13.2"
 junitVersion = "1.3.0"
 espressoCore = "3.7.0"
@@ -21,7 +20,6 @@ androidx-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graph
 androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
 androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
 coil = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref = "coil" }
-xposed = { group = "de.robv.android.xposed", name ="api", version.ref="xposed"}
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }

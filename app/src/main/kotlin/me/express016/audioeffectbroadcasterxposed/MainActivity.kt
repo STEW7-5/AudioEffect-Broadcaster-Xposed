@@ -1,6 +1,5 @@
 package me.express016.audioeffectbroadcasterxposed
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -10,7 +9,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.annotation.Keep
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -23,7 +21,7 @@ import me.express016.audioeffectbroadcasterxposed.ui.theme.AudioEffectBroadcaste
 class MainActivity : ComponentActivity() {
 
     private val prefs: SharedPreferences by lazy {
-        openModulePrefs(this)
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,29 +38,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             AudioEffectBroadcasterTheme {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    HomeScreen(viewModel = viewModel, isModuleActive = ::isModuleActive)
+                    HomeScreen(viewModel = viewModel)
                 }
-            }
-        }
-    }
-
-    @Keep
-    fun isModuleActive() = false
-
-    companion object {
-        /**
-         * Official LSPosed "New XSharedPreferences" pattern (Android 8..16):
-         * Uses MODE_WORLD_READABLE so LSPosed hooks ContextImpl.getPreferencesDir()
-         * and exposes prefs safely to hooked target apps across Android 11-16 sandboxes.
-         * Falls back to MODE_PRIVATE if module is not yet active in LSPosed.
-         */
-        @Suppress("DEPRECATION")
-        @SuppressLint("WorldReadableFiles")
-        fun openModulePrefs(context: Context): SharedPreferences {
-            return try {
-                context.getSharedPreferences(PREFS, Context.MODE_WORLD_READABLE)
-            } catch (_: SecurityException) {
-                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             }
         }
     }

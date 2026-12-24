@@ -1,6 +1,13 @@
 package me.express016.audioeffectbroadcasterxposed.ui.bottomsheets
 
 import android.content.pm.ApplicationInfo
+import android.graphics.drawable.Drawable
+
+data class AppUiModel(
+    val packageName: String,
+    val label: String,
+    val icon: Drawable
+)
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box

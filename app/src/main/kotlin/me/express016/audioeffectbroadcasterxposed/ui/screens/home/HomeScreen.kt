@@ -92,9 +92,7 @@ import me.express016.audioeffectbroadcasterxposed.model.PresetCategory
 import me.express016.audioeffectbroadcasterxposed.model.SheetType
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
 import me.express016.audioeffectbroadcasterxposed.model.VoicePreset
-import me.express016.audioeffectbroadcasterxposed.ui.bottomsheets.AppsSheetContent
 import me.express016.audioeffectbroadcasterxposed.ui.bottomsheets.MicAppsSheetContent
-import me.express016.audioeffectbroadcasterxposed.ui.bottomsheets.MiscellaneousSheetContent
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfAmber
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfBorder
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfCrimson
@@ -120,8 +118,7 @@ private enum class StudioTab(val title: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
-    viewModel: HomeViewModel,
-    isModuleActive: () -> Boolean
+    viewModel: HomeViewModel
 ) {
     val context = LocalContext.current
     val config by viewModel.voiceConfig.collectAsStateWithLifecycle()
@@ -144,7 +141,11 @@ fun HomeScreen(
     ) { granted ->
         if (granted) {
             micPermissionDenied = false
-            viewModel.togglePreview()
+            if (!viewModel.hasHeadsetConnected()) {
+                showHeadsetConfirm = true
+            } else {
+                viewModel.startPreviewConfirmed()
+            }
         } else {
             micPermissionDenied = true
             viewModel.showInfoMessage("يلزم إذن الميكروفون لتجربة صوتك")
@@ -367,36 +368,10 @@ fun HomeScreen(
                             )
                         }
                         item {
-                            Text(
-                                text = "بث مشغّل الصوت لـ EQ (اختياري عبر LSPosed)",
-                                color = VfTextSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                            ZygiskEngineStatusCard(
+                                status = zygiskStatus,
+                                onSyncClick = { viewModel.refreshZygiskStatus() }
                             )
-                        }
-                        item {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                CompactTileCard(
-                                    modifier = Modifier.weight(1f),
-                                    title = "تطبيقات الصوت",
-                                    subtitle = "إجبار AudioTrack",
-                                    iconRes = R.drawable.outline_android_24,
-                                    accent = VfCyan,
-                                    onClick = { viewModel.openSheet(SheetType.FORCED_AUDIOTRACK_APPS) }
-                                )
-                                CompactTileCard(
-                                    modifier = Modifier.weight(1f),
-                                    title = "إعدادات متقدمة",
-                                    subtitle = "التأخير وطريقة الربط",
-                                    iconRes = R.drawable.outline_settings_24,
-                                    accent = VfEmerald,
-                                    onClick = { viewModel.openSheet(SheetType.MISCELLANEOUS) }
-                                )
-                            }
                         }
                     }
                 }
@@ -447,8 +422,6 @@ fun HomeScreen(
             ) {
                 when (viewModel.currentSheet) {
                     SheetType.MIC_TARGET_APPS -> MicAppsSheetContent(viewModel)
-                    SheetType.FORCED_AUDIOTRACK_APPS -> AppsSheetContent(viewModel)
-                    SheetType.MISCELLANEOUS -> MiscellaneousSheetContent(viewModel)
                     else -> Unit
                 }
             }
@@ -1028,25 +1001,42 @@ private fun SimpleSwitchRow(title: String, subtitle: String, checked: Boolean, o
 }
 
 @Composable
-private fun CompactTileCard(
-    modifier: Modifier,
-    title: String,
-    subtitle: String,
-    iconRes: Int,
-    accent: Color,
-    onClick: () -> Unit
+private fun ZygiskEngineStatusCard(
+    status: ZygiskStatus,
+    onSyncClick: () -> Unit
 ) {
     Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
         color = VfSurface,
-        border = BorderStroke(1.dp, VfBorder),
-        onClick = onClick
+        border = BorderStroke(1.dp, if (status.moduleInstalled) VfViolet.copy(alpha = 0.45f) else VfBorder),
+        onClick = onSyncClick
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(ImageVector.vectorResource(iconRes), null, tint = accent, modifier = Modifier.size(22.dp))
-            Text(title, color = VfTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
-            Text(subtitle, color = VfTextMuted, fontSize = 11.sp, maxLines = 1)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("محرك Zygisk المستقل", color = VfTextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    text = status.moduleVersion,
+                    color = if (status.moduleInstalled) VfEmerald else VfAmber,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = "يعمل مباشرة عبر Zygisk (AudioRecord JNI + AAudio + OpenSL ES) مع مزامنة حيّة في الذاكرة — بدون أي اعتماد على LSPosed.",
+                color = VfTextMuted,
+                fontSize = 11.sp
+            )
+            Text(
+                text = "اضغط لتحديث الحالة وإعادة المزامنة",
+                color = VfCyan,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }

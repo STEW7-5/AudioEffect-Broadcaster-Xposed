@@ -40,8 +40,8 @@ android {
         applicationId = "me.express016.audioeffectbroadcasterxposed"
         minSdk = 24
         targetSdk = 36
-        versionCode = 34
-        versionName = "3.2.1"
+        versionCode = 35
+        versionName = "3.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -115,7 +115,6 @@ kotlin {
 }
 
 dependencies {
-    compileOnly(libs.xposed)
     implementation(libs.coil)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)

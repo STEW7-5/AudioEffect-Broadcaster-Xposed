@@ -19,7 +19,6 @@ import me.express016.audioeffectbroadcasterxposed.data.ipc.ZygiskStatus
 import me.express016.audioeffectbroadcasterxposed.data.ipc.ZygiskSyncManager
 import me.express016.audioeffectbroadcasterxposed.data.local.AppSettingsManager
 import me.express016.audioeffectbroadcasterxposed.dsp.VoicePreviewEngine
-import me.express016.audioeffectbroadcasterxposed.model.ExecutionMode
 import me.express016.audioeffectbroadcasterxposed.model.SheetType
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
 import me.express016.audioeffectbroadcasterxposed.model.VoicePreset
@@ -30,20 +29,11 @@ class HomeViewModel(
     private val appContext: Context? = null
 ) : ViewModel() {
 
-    private val checkedAppsState = MutableStateFlow<Set<String>>(emptySet())
-    val checkedApps: StateFlow<Set<String>> = checkedAppsState.asStateFlow()
-
     private val micTargetAppsState = MutableStateFlow<Set<String>>(emptySet())
     val micTargetApps: StateFlow<Set<String>> = micTargetAppsState.asStateFlow()
 
     private val allAppsMicState = MutableStateFlow(false)
     val allAppsMic: StateFlow<Boolean> = allAppsMicState.asStateFlow()
-
-    private val delayState = MutableStateFlow(0L)
-    val delay: StateFlow<Long> = delayState.asStateFlow()
-
-    private val executionModeState = MutableStateFlow(ExecutionMode.POST_HOOK)
-    val executionMode: StateFlow<ExecutionMode> = executionModeState.asStateFlow()
 
     private val voiceConfigState = MutableStateFlow(VoiceConfig())
     val voiceConfig: StateFlow<VoiceConfig> = voiceConfigState.asStateFlow()
@@ -54,11 +44,8 @@ class HomeViewModel(
     private val syncMessageState = MutableStateFlow<String?>(null)
     val syncMessage: StateFlow<String?> = syncMessageState.asStateFlow()
 
-    private val checkedDirty = AtomicBoolean(false)
     private val targetsDirty = AtomicBoolean(false)
     private val allAppsDirty = AtomicBoolean(false)
-    private val delayDirty = AtomicBoolean(false)
-    private val modeDirty = AtomicBoolean(false)
     private val voiceDirty = AtomicBoolean(false)
 
     private val _settingsLoaded = MutableStateFlow(false)
@@ -77,22 +64,16 @@ class HomeViewModel(
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            val loadedChecked = settings.getCheckedApps()
             val loadedTargets = settings.getMicTargetApps()
             val loadedAll = settings.getAllAppsMicHook()
-            val loadedDelay = settings.getDelay()
-            val loadedMode = settings.getExecutionMode()
             val loadedVoice = settings.getVoiceConfig()
 
-            if (!checkedDirty.get()) checkedAppsState.value = loadedChecked
             if (!targetsDirty.get()) micTargetAppsState.value = loadedTargets
             if (!allAppsDirty.get()) allAppsMicState.value = loadedAll
-            if (!delayDirty.get()) delayState.value = loadedDelay
-            if (!modeDirty.get()) executionModeState.value = loadedMode
             if (!voiceDirty.get()) voiceConfigState.value = loadedVoice
             _settingsLoaded.value = true
 
-            // Probe Zygisk/root immediately at startup so live sync works without manual Refresh!
+            // Probe Zygisk/root immediately at startup so live sync works without manual Refresh
             val status = ZygiskSyncManager.checkStatus()
             val ok = if (status.hasRoot) {
                 ZygiskSyncManager.syncToZygiskRoot(
@@ -136,7 +117,6 @@ class HomeViewModel(
                 false
             }
             zygiskStatusState.value = status.copy(lastSyncOk = ok)
-            appContext?.let { ZygiskSyncManager.broadcastLiveUpdate(it, voiceConfigState.value) }
             showBanner(
                 when {
                     !status.hasRoot -> "يتطلب صلاحية Root للمزامنة مع وحدة Zygisk"
@@ -167,12 +147,6 @@ class HomeViewModel(
     fun toggleMuteMic() {
         updateVoiceConfig(immediatePersist = true) {
             it.copy(muteMic = !it.muteMic, sequence = it.sequence + 1)
-        }
-    }
-
-    fun toggleBlockMediaRecorder() {
-        updateVoiceConfig(immediatePersist = true) {
-            it.copy(blockMediaRecorder = !it.blockMediaRecorder, sequence = it.sequence + 1)
         }
     }
 
@@ -209,12 +183,10 @@ class HomeViewModel(
         val next = voiceConfigState.updateAndGet(transform)
         previewEngine.updateConfig(next)
 
-        // Debounce all disk I/O, broadcasts & root sync off the main thread!
         syncDebounceJob?.cancel()
         syncDebounceJob = viewModelScope.launch(Dispatchers.IO) {
             if (!immediatePersist) delay(160)
             settings.saveVoiceConfig(next)
-            appContext?.let { ZygiskSyncManager.broadcastLiveUpdate(it, next) }
             if (zygiskStatusState.value.hasRoot) {
                 val ok = ZygiskSyncManager.syncToZygiskRoot(
                     next, micTargetAppsState.value, allAppsMicState.value
@@ -233,7 +205,6 @@ class HomeViewModel(
         }
         viewModelScope.launch(Dispatchers.IO) {
             settings.saveMicTargetApps(newSet)
-            appContext?.let { ZygiskSyncManager.broadcastLiveUpdate(it, voiceConfigState.value) }
             if (zygiskStatusState.value.hasRoot) {
                 val ok = ZygiskSyncManager.syncToZygiskRoot(
                     voiceConfigState.value, newSet, allAppsMicState.value
@@ -248,7 +219,6 @@ class HomeViewModel(
         val next = allAppsMicState.updateAndGet { !it }
         viewModelScope.launch(Dispatchers.IO) {
             settings.saveAllAppsMicHook(next)
-            appContext?.let { ZygiskSyncManager.broadcastLiveUpdate(it, voiceConfigState.value) }
             if (zygiskStatusState.value.hasRoot) {
                 val ok = ZygiskSyncManager.syncToZygiskRoot(
                     voiceConfigState.value, micTargetAppsState.value, next
@@ -258,54 +228,11 @@ class HomeViewModel(
         }
     }
 
-    fun toggleApp(packageName: String) {
-        checkedDirty.set(true)
-        val newSet = checkedAppsState.updateAndGet { currentSet ->
-            currentSet.toMutableSet().apply {
-                if (!add(packageName)) remove(packageName)
-            }
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            settings.saveCheckedApps(newSet)
-        }
-    }
-
-    fun saveDelay(value: Long) {
-        delayDirty.set(true)
-        delayState.value = value
-        viewModelScope.launch(Dispatchers.IO) {
-            settings.saveDelay(value)
-        }
-    }
-
-    fun saveExecutionMode(value: ExecutionMode) {
-        modeDirty.set(true)
-        executionModeState.value = value
-        viewModelScope.launch(Dispatchers.IO) {
-            settings.saveExecutionMode(value)
-        }
-    }
-
     fun startPreviewConfirmed() {
         if (voiceConfigState.value.muteMic) {
             showBanner("الميكروفون مكتوم حالياً — ألغِ الكتم لسماع صوتك")
         }
         previewEngine.start(voiceConfigState.value)
-    }
-
-    fun togglePreview() {
-        if (previewEngine.isRunning.value) {
-            previewEngine.stop()
-        } else {
-            val ctx = appContext
-            if (ctx != null && !previewEngine.hasHeadsetConnected(ctx)) {
-                showBanner("يُنصح بتوصيل سماعة أذن لتفادي صدى أو صفير الصوت")
-            }
-            if (voiceConfigState.value.muteMic) {
-                showBanner("الميكروفون مكتوم حالياً — ألغِ الكتم لسماع صوتك")
-            }
-            previewEngine.start(voiceConfigState.value)
-        }
     }
 
     fun stopPreview() {

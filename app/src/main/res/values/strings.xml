@@ -1,4 +1,3 @@
 <resources>
     <string name="app_name">VoiceForge X</string>
-    <string name="xposed_description">Dual-layer LSPosed + Zygisk zero-leak microphone voice changer, EQ &amp; AudioEffect broadcaster.</string>
 </resources>

@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-android:
-    name: Build LSPosed APK & Zygisk Module
+    name: Build VoiceForge APK & Zygisk Module
     runs-on: ubuntu-latest
 
     steps:
@@ -138,7 +138,7 @@ jobs:
           unzip -l "$GITHUB_WORKSPACE/$ZIP_NAME"
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
 
-      - name: Upload LSPosed APK Artifacts
+      - name: Upload VoiceForge APK Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: VoiceForge-X-APK
