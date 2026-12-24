@@ -11,6 +11,7 @@ import me.express016.audioeffectbroadcasterxposed.Utils.broadcastAudioEffectActi
 import me.express016.audioeffectbroadcasterxposed.model.ExecutionMode
 import me.express016.audioeffectbroadcasterxposed.toHook
 
+private val exoHandler = Handler(Looper.getMainLooper())
 
 fun hookExoPlayerImpl(
     lpparam: XC_LoadPackage.LoadPackageParam,
@@ -25,25 +26,25 @@ fun hookExoPlayerImpl(
         XposedHelpers.findAndHookMethod(
             exoPlayerImpl, "setPlayWhenReady", Boolean::class.javaPrimitiveType,
             executionMode.toHook { param ->
-                val playerInstance = param?.thisObject
+                val playerInstance = param?.thisObject ?: return@toHook null
+                val playWhenReady = param.args?.getOrNull(0) as? Boolean ?: return@toHook null
 
-                playerInstance?.let {
-                    val playWhenReady = param.args[0] as Boolean
-
-                    val action = if (playWhenReady) {
-                        AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION
-                    } else {
-                        AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION
-                    }
-
-                    val audioSessionId = XposedHelpers.callMethod(
-                        playerInstance, "getAudioSessionId"
-                    ) as Int? ?: return@let
-
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        broadcastAudioEffectAction(audioSessionId, action)
-                    }, delay)
+                val action = if (playWhenReady) {
+                    AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION
+                } else {
+                    AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION
                 }
+
+                val audioSessionId = try {
+                    XposedHelpers.callMethod(playerInstance, "getAudioSessionId") as? Int ?: 0
+                } catch (_: Throwable) {
+                    0
+                }
+                if (audioSessionId <= 0) return@toHook null
+
+                exoHandler.postDelayed({
+                    broadcastAudioEffectAction(audioSessionId, action)
+                }, delay)
             })
 
         return true

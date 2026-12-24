@@ -16,5 +16,5 @@ val VfAmber = Color(0xFFFFB340)
 val VfCrimson = Color(0xFFFF453A)
 
 val VfTextPrimary = Color(0xFFF2F6FF)
-val VfTextSecondary = Color(0xFF9AA8C7)
-val VfTextMuted = Color(0xFF607091)
+val VfTextSecondary = Color(0xFF9FB0D1)
+val VfTextMuted = Color(0xFF7D90B5)

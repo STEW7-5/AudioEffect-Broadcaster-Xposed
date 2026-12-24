@@ -1,11 +1,12 @@
 package me.express016.audioeffectbroadcasterxposed.ui.bottomsheets
 
-
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -18,11 +19,10 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,81 +52,40 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
     val initialDelay by viewModel.delay.collectAsStateWithLifecycle()
     val initialExecutionModeOption by viewModel.executionMode.collectAsStateWithLifecycle()
 
-    var delay by remember(initialDelay) { mutableLongStateOf(initialDelay) }
-    var executionModeOption by remember(initialExecutionModeOption) {
-        mutableStateOf(
-            initialExecutionModeOption
-        )
-    }
-
+    var delayText by remember { mutableStateOf(initialDelay.toString()) }
+    var executionModeOption by remember { mutableStateOf(initialExecutionModeOption) }
+    var expanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .imePadding()
+            .navigationBarsPadding()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-
         Text(
-            text = "Miscellaneous", style = MaterialTheme.typography.titleLarge
+            text = "إعدادات الهوك المتقدمة",
+            style = MaterialTheme.typography.titleLarge
         )
-
 
         HorizontalDivider()
 
-        /*
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-            ),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.Top) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.outline_info_24),
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Text("Execution Mode", style =
-                            MaterialTheme.typography.titleMedium
-                        )
-                    }
-
-
-                    HookInfoText(
-                        label = "POST_HOOK",
-                        description = "After the player has played/stopped music."
-                    )
-                    HookInfoText(
-                        label = "PRE_HOOK",
-                        description = "Before the player has played/stopped music."
-                    )
-                }
-        }
-         */
-
-        var expanded by remember { mutableStateOf(false) }
-
         ExposedDropdownMenuBox(expanded, onExpandedChange = { expanded = !expanded }) {
-            TextField(
-                label = { Text("Execution Mode") },
+            OutlinedTextField(
+                label = { Text("وضع التنفيذ (Execution Mode)") },
                 supportingText = {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         HookInfoText(
                             label = "POST_HOOK",
-                            description = "After the player has played/stopped music."
+                            description = "بعد تشغيل أو إيقاف الصوت."
                         )
                         HookInfoText(
                             label = "PRE_HOOK",
-                            description = "Before the player has played/stopped music."
+                            description = "قبل تشغيل أو إيقاف الصوت."
                         )
                     }
                 },
-
                 value = executionModeOption.name,
                 onValueChange = {},
                 readOnly = true,
@@ -145,9 +104,10 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
                 shape = RoundedCornerShape(12.dp)
             )
 
-
             ExposedDropdownMenu(
-                expanded = expanded, onDismissRequest = { expanded = false }) {
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
                 executionModeOptions.forEach { option ->
                     DropdownMenuItem(
                         text = { Text(option.name, color = MaterialTheme.colorScheme.onSurface) },
@@ -159,25 +119,20 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
                     )
                 }
             }
-
         }
 
-        TextField(
-            value = delay.toString(),
+        OutlinedTextField(
+            value = delayText,
             onValueChange = { str ->
-                if (str.all { it.isDigit() }) {
-                    delay = try {
-                        str.toLong()
-                    } catch (_: NumberFormatException) {
-                        0
-                    }
-
+                if (str.length <= 6 && str.all { it.isDigit() }) {
+                    delayText = str
                 }
             },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Execute delay (ms)") },
+            label = { Text("تأخير التنفيذ (ms)") },
             keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Number, imeAction = ImeAction.Done
+                keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Done
             ),
             leadingIcon = {
                 Icon(
@@ -192,11 +147,11 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             Button(
                 onClick = {
-                    viewModel.run {
-                        saveDelay(delay)
-                        saveExecutionMode(executionModeOption)
-                    }
-                    Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
+                    val parsedDelay = delayText.toLongOrNull() ?: 0L
+                    delayText = parsedDelay.toString()
+                    viewModel.saveDelay(parsedDelay)
+                    viewModel.saveExecutionMode(executionModeOption)
+                    Toast.makeText(context, "تم الحفظ", Toast.LENGTH_SHORT).show()
                 }
             ) {
                 Row(
@@ -208,20 +163,17 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
                         ImageVector.vectorResource(R.drawable.outline_save_24),
                         contentDescription = null
                     )
-                    Text("Save")
+                    Text("حفظ")
                 }
             }
 
             Button(
                 onClick = {
-                    delay = 0
+                    delayText = "0"
                     executionModeOption = ExecutionMode.POST_HOOK
-                    viewModel.run {
-                        saveDelay(0)
-                        saveExecutionMode(ExecutionMode.POST_HOOK)
-                    }
-
-                    Toast.makeText(context, "Reset", Toast.LENGTH_SHORT).show()
+                    viewModel.saveDelay(0)
+                    viewModel.saveExecutionMode(ExecutionMode.POST_HOOK)
+                    Toast.makeText(context, "تمت إعادة الضبط", Toast.LENGTH_SHORT).show()
                 }
             ) {
                 Row(
@@ -233,13 +185,10 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
                         ImageVector.vectorResource(R.drawable.outline_refresh_24),
                         contentDescription = null
                     )
-                    Text("Reset")
+                    Text("إعادة ضبط")
                 }
-
             }
         }
-
-
     }
 }
 

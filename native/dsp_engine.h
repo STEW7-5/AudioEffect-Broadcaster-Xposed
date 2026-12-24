@@ -1,6 +1,7 @@
 #pragma once
 
 #include "voice_config.h"
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -18,6 +19,9 @@ struct BiquadState {
         float y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
+        // Anti-denormal guard keeps ARM NEON/VFP fast during silence
+        if (std::fabs(z1) < 1e-18f) z1 = 0.0f;
+        if (std::fabs(z2) < 1e-18f) z2 = 0.0f;
         return y;
     }
 
@@ -49,17 +53,17 @@ public:
     }
 
 private:
-    static constexpr int kMaxChannels = 2;
+    static constexpr int kMaxChannels = 8;
     static constexpr int kEqBands = 5;
 
     struct ChannelState {
         // Vocal polish front-end & anti-rasp / anti-hiss stages
-        BiquadState rumbleHp;       // Removes plosives & low mud (~85Hz)
-        BiquadState deRaspDetect;   // Detects harsh throat/nasal rasp (~2.2kHz)
-        BiquadState deRaspCut;      // Gentle static notch to smooth rasp
-        BiquadState deEssDetect;    // Detects sibilance / hiss ("س/ش/خ" ~6.2kHz)
-        BiquadState hissLowPass;    // Anti-fizz ceiling (smooths digital grain)
-        BiquadState warmthShelf;    // Restores body after pitch lift
+        BiquadState rumbleHp;
+        BiquadState deRaspDetect;
+        BiquadState deRaspCut;
+        BiquadState deEssDetect;
+        BiquadState hissLowPass;
+        BiquadState warmthShelf;
 
         // Standard EQ & shaping filters
         BiquadState eq[kEqBands];
@@ -69,7 +73,7 @@ private:
         BiquadState bpLowPass;
         BiquadState whisperHp;
 
-        // 3-head Hann-windowed smooth granular pitch shifter
+        // 3-head Hann-windowed smooth granular pitch shifter + dry latency alignment
         std::vector<float> pitchBuf;
         int pitchWriteIdx = 0;
         float pitchPhase = 0.0f;
@@ -87,10 +91,12 @@ private:
         float holdSample = 0.0f;
         int holdCounter = 0;
 
-        // Envelopes for gate, whisper, de-rasp, de-esser, vocal compressor
-        float env = 0.0f;
+        // Per-channel envelopes & dynamics (prevents stereo crosstalk!)
+        float env = 0.0f;      // pre-pitch (for noise gate)
+        float postEnv = 0.0f;  // post-pitch/EQ (aligned with De-Rasp / De-Esser / Sub-Octave)
         float raspEnv = 0.0f;
         float sibEnv = 0.0f;
+        float gateGain = 1.0f;
         float compGain = 1.0f;
         float deRaspGain = 1.0f;
         float deEssGain = 1.0f;
@@ -104,7 +110,8 @@ private:
     };
 
     void updateFilters();
-    float processSample(int ch, float in);
+    void updateTimeConstants();
+    float processSample(int ch, float in, float& alignedDryOut);
     float nextNoise();
 
     int sampleRate_ = 48000;
@@ -112,11 +119,19 @@ private:
     bool prepared_ = false;
     bool filtersDirty_ = true;
 
-    VoiceConfigPacket config_;
-    ChannelState chState_[kMaxChannels];
+    // Sample-rate scaled dynamics coefficients
+    float envAtk_ = 0.004f, envRel_ = 0.0003f;
+    float gateAtk_ = 0.005f, gateRel_ = 0.0003f;
+    float raspAtk_ = 0.005f, raspRel_ = 0.0005f;
+    float deRaspAtk_ = 0.007f, deRaspRel_ = 0.0003f;
+    float sibAtk_ = 0.014f, sibRel_ = 0.0007f;
+    float deEssAtk_ = 0.017f, deEssRel_ = 0.0005f;
+    float compAtk_ = 0.003f, compRel_ = 0.0002f;
+    float subLpAlpha_ = 0.03f;
 
+    VoiceConfigPacket config_;
+    std::vector<ChannelState> chState_;
     uint32_t rngState_ = 0x12345678u;
-    float gateGain_ = 1.0f;
 };
 
 } // namespace voiceforge

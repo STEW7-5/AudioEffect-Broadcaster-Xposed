@@ -2,7 +2,5 @@
 <resources>
     <style name="Theme.AudioEffectBroadcaster" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#FF07090E</item>
-        <item name="android:statusBarColor">#FF07090E</item>
-        <item name="android:navigationBarColor">#FF07090E</item>
     </style>
 </resources>

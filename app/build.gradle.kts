@@ -1,6 +1,5 @@
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.jetbrains.kotlin.konan.properties.Properties
-import java.io.FileInputStream
 
 plugins {
     alias(libs.plugins.android.application)
@@ -11,11 +10,12 @@ val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties()
 val hasReleaseKeystore = keystorePropertiesFile.exists()
 if (hasReleaseKeystore) {
-    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
 
 android {
     namespace = "me.express016.audioeffectbroadcasterxposed"
+    ndkVersion = "27.2.12479018"
     compileSdk {
         version = release(36)
     }
@@ -23,10 +23,15 @@ android {
     signingConfigs {
         create("release") {
             if (hasReleaseKeystore) {
-                keyAlias = keystoreProperties["keyAlias"] as String
-                keyPassword = keystoreProperties["keyPassword"] as String
-                storeFile = file(keystoreProperties["storeFile"] as String)
-                storePassword = keystoreProperties["storePassword"] as String
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                    ?: error("Missing keyAlias in keystore.properties")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                    ?: error("Missing keyPassword in keystore.properties")
+                val storePath = keystoreProperties.getProperty("storeFile")
+                    ?: error("Missing storeFile in keystore.properties")
+                storeFile = rootProject.file(storePath)
+                storePassword = keystoreProperties.getProperty("storePassword")
+                    ?: error("Missing storePassword in keystore.properties")
             }
         }
     }
@@ -46,7 +51,8 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-O3", "-ffast-math", "-Wall")
+                // Do NOT enable -ffast-math: it disables std::isfinite() NaN/Inf guards!
+                cppFlags += listOf("-std=c++17", "-Wall")
             }
         }
     }
@@ -59,12 +65,24 @@ android {
     }
 
     buildTypes {
+        debug {
+            externalNativeBuild {
+                cmake {
+                    cppFlags += listOf("-O1", "-g")
+                }
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
             )
+            externalNativeBuild {
+                cmake {
+                    cppFlags += listOf("-O3", "-fno-math-errno", "-fno-trapping-math")
+                }
+            }
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {

@@ -18,7 +18,6 @@ import me.express016.audioeffectbroadcasterxposed.DEFAULT_MIC_TARGET_PACKAGES
 import me.express016.audioeffectbroadcasterxposed.EXTRA_ALL_APPS_MIC
 import me.express016.audioeffectbroadcasterxposed.EXTRA_BLOCK_MEDIA_RECORDER
 import me.express016.audioeffectbroadcasterxposed.EXTRA_CONFIG_BYTES
-import me.express016.audioeffectbroadcasterxposed.EXTRA_MUTE_MIC
 import me.express016.audioeffectbroadcasterxposed.EXTRA_TARGET_PACKAGES
 import me.express016.audioeffectbroadcasterxposed.PREFS
 import me.express016.audioeffectbroadcasterxposed.PREFS_ALL_APPS_MIC_HOOK
@@ -28,15 +27,17 @@ import me.express016.audioeffectbroadcasterxposed.TAG
 import me.express016.audioeffectbroadcasterxposed.data.ipc.ConfigProvider
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
 import java.io.File
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Lives inside each LSPosed-hooked target process (e.g. Google Meet, WhatsApp, Discord).
- * Triple-layer config synchronization guaranteed across Android 7..16:
- *  1. LSPosed New XSharedPreferences (works even under Android 11-16 package visibility!)
- *  2. Live BroadcastReceiver (sub-millisecond preset/slider updates during active calls)
- *  3. Exported ContentProvider fallback
- *  4. Atomic mirror into target `cacheDir/vf_live.bin` so Zygisk Native hot-reloads instantly.
+ * Lives inside each LSPosed-hooked target process.
+ * Secure, non-blocking config sync across Android 7..16:
+ *  - LSPosed New XSharedPreferences (immune to Android 11-16 <queries> & spoofed broadcasts!)
+ *  - Payload-less ACTION_VOICE_CONFIG_UPDATED invalidation ping triggers immediate XPrefs reload
+ *  - ContentProvider fallback if XPrefs is unreadable
+ *  - Background single-thread executor writes target cacheDir/vf_live.bin atomically for Zygisk Native
  */
 object HookConfigClient {
     @Volatile
@@ -54,27 +55,21 @@ object HookConfigClient {
     @Volatile
     var currentPackageName: String = ""
 
-    @Volatile
-    private var lastFetchMs: Long = 0L
-
+    private val lastFetchMs = AtomicLong(0L)
+    private val lastRegisterAttemptMs = AtomicLong(0L)
     private val receiverRegistered = AtomicBoolean(false)
-    private val listeners = ArrayList<(VoiceConfig) -> Unit>()
-    private val lock = Any()
+    private val loadedOnce = AtomicBoolean(false)
+    private val fileWriteLock = Any()
+
+    private val bgExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "VF-ConfigSync").apply { isDaemon = true }
+    }
 
     private val xPrefs: XSharedPreferences? by lazy {
         try {
-            XSharedPreferences(BuildConfig.APPLICATION_ID, PREFS).apply {
-                makeWorldReadable()
-                reload()
-            }
+            XSharedPreferences(BuildConfig.APPLICATION_ID, PREFS)
         } catch (_: Throwable) {
             null
-        }
-    }
-
-    fun addListener(listener: (VoiceConfig) -> Unit) {
-        synchronized(lock) {
-            listeners.add(listener)
         }
     }
 
@@ -84,78 +79,41 @@ object HookConfigClient {
         return allAppsMic || targetPackages.contains(pkg)
     }
 
-    fun ensureInitialized(context: Context? = null) {
+    fun ensureInitialized(context: Context? = null, forceAsyncRefresh: Boolean = false) {
         val ctx = context ?: AndroidAppHelper.currentApplication()
         if (ctx != null && currentPackageName.isEmpty()) {
             currentPackageName = ctx.packageName
         }
 
-        if (ctx != null && receiverRegistered.compareAndSet(false, true)) {
-            registerReceiver(ctx)
+        val now = System.currentTimeMillis()
+        if (ctx != null && !receiverRegistered.get()) {
+            val prevAttempt = lastRegisterAttemptMs.get()
+            if (now - prevAttempt > 10_000L && lastRegisterAttemptMs.compareAndSet(prevAttempt, now)) {
+                registerReceiver(ctx)
+            }
         }
 
-        val now = System.currentTimeMillis()
-        if (now - lastFetchMs > 2000L) {
-            lastFetchMs = now
-            // Layer 1: New XSharedPreferences (immune to Android 11+ <queries> blocking!)
-            val loadedFromXPrefs = refreshFromXSharedPreferences(ctx)
-            // Layer 2: Fallback/supplement from ContentProvider if reachable
-            if (!loadedFromXPrefs && ctx != null) {
-                refreshFromProvider(ctx)
+        val prevFetch = lastFetchMs.get()
+        if (forceAsyncRefresh || (now - prevFetch > 1800L && lastFetchMs.compareAndSet(prevFetch, now))) {
+            if (forceAsyncRefresh) lastFetchMs.set(now)
+            val appCtx = ctx?.applicationContext ?: ctx
+            bgExecutor.execute {
+                val ok = refreshFromXSharedPreferences(appCtx, forceReload = forceAsyncRefresh)
+                if (!ok && appCtx != null) {
+                    refreshFromProvider(appCtx)
+                }
             }
         }
     }
 
-    private fun refreshFromXSharedPreferences(ctx: Context?): Boolean {
-        val prefs = xPrefs ?: return false
-        return try {
-            if (!prefs.hasFileChanged() && currentConfig.sequence > 1) return true
-            prefs.reload()
-            if (!prefs.fileCanBeRead()) return false
-
-            val json = prefs.getString(PREFS_VOICE_CONFIG_JSON, null) ?: return false
-            val parsed = VoiceConfig.fromJson(json)
-            val targets = prefs.getStringSet(PREFS_MIC_TARGET_PACKAGES, DEFAULT_MIC_TARGET_PACKAGES)
-                ?.toSet() ?: DEFAULT_MIC_TARGET_PACKAGES
-            val allApps = prefs.getBoolean(PREFS_ALL_APPS_MIC_HOOK, false)
-
-            targetPackages = targets
-            allAppsMic = allApps
-            applyConfig(parsed, ctx, parsed.toPacketBytes())
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "XSharedPreferences read skipped in $currentPackageName: ${t.message}")
-            false
-        }
-    }
-
     private fun registerReceiver(ctx: Context) {
+        if (!receiverRegistered.compareAndSet(false, true)) return
         try {
             val filter = IntentFilter(ACTION_VOICE_CONFIG_UPDATED)
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
-                    if (intent == null) return
-                    val bytes = intent.getByteArrayExtra(EXTRA_CONFIG_BYTES)
-                    val targets = intent.getStringArrayListExtra(EXTRA_TARGET_PACKAGES)
-                    val allApps = intent.getBooleanExtra(EXTRA_ALL_APPS_MIC, allAppsMic)
-                    val blockMr = intent.getBooleanExtra(
-                        EXTRA_BLOCK_MEDIA_RECORDER, currentConfig.blockMediaRecorder
-                    )
-                    val muteMic = intent.getBooleanExtra(EXTRA_MUTE_MIC, currentConfig.muteMic)
-
-                    if (targets != null) {
-                        targetPackages = targets.toSet()
-                    }
-                    allAppsMic = allApps
-
-                    val parsed = VoiceConfig.fromPacketBytes(bytes)
-                    if (parsed != null) {
-                        val merged = parsed.copy(
-                            blockMediaRecorder = blockMr,
-                            muteMic = muteMic || parsed.muteMic
-                        )
-                        applyConfig(merged, context ?: ctx, merged.toPacketBytes())
-                    }
+                    // Security: treat broadcast strictly as an invalidation ping — NEVER trust extras!
+                    ensureInitialized(context ?: ctx, forceAsyncRefresh = true)
                 }
             }
 
@@ -166,13 +124,37 @@ object HookConfigClient {
                 ctx.registerReceiver(receiver, filter)
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed registering config receiver in $currentPackageName: ${t.message}")
+            Log.w(TAG, "Failed registering config ping receiver in $currentPackageName: ${t.message}")
             receiverRegistered.set(false)
         }
     }
 
-    fun refreshFromProvider(context: Context? = null) {
-        val ctx = context ?: AndroidAppHelper.currentApplication() ?: return
+    private fun refreshFromXSharedPreferences(ctx: Context?, forceReload: Boolean): Boolean {
+        val prefs = xPrefs ?: return false
+        return try {
+            val file = prefs.file
+            if (file == null || !file.canRead()) return false
+            if (loadedOnce.get() && !forceReload && !prefs.hasFileChanged()) return true
+
+            prefs.reload()
+            val json = prefs.getString(PREFS_VOICE_CONFIG_JSON, null) ?: return false
+            val parsed = VoiceConfig.fromJson(json)
+            val targets = prefs.getStringSet(PREFS_MIC_TARGET_PACKAGES, DEFAULT_MIC_TARGET_PACKAGES)
+                ?.toSet() ?: DEFAULT_MIC_TARGET_PACKAGES
+            val allApps = prefs.getBoolean(PREFS_ALL_APPS_MIC_HOOK, false)
+
+            targetPackages = targets
+            allAppsMic = allApps
+            loadedOnce.set(true)
+            applyConfig(parsed, ctx)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "XSharedPreferences read skipped in $currentPackageName: ${t.message}")
+            false
+        }
+    }
+
+    private fun refreshFromProvider(ctx: Context) {
         try {
             val bundle: Bundle? = ctx.contentResolver.call(
                 Uri.parse(CONFIG_PROVIDER_URI),
@@ -187,38 +169,41 @@ object HookConfigClient {
             val allApps = bundle.getBoolean(EXTRA_ALL_APPS_MIC, false)
             val blockMr = bundle.getBoolean(EXTRA_BLOCK_MEDIA_RECORDER, false)
 
-            if (targets != null) {
-                targetPackages = targets.toSet()
-            }
+            if (targets != null) targetPackages = targets.toSet()
             allAppsMic = allApps
 
             val parsed = VoiceConfig.fromPacketBytes(bytes)
             if (parsed != null) {
-                val merged = parsed.copy(blockMediaRecorder = blockMr)
-                applyConfig(merged, ctx, merged.toPacketBytes())
+                applyConfig(parsed.copy(blockMediaRecorder = blockMr), ctx)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "ConfigProvider fetch failed in $currentPackageName: ${t.message}")
         }
     }
 
-    private fun applyConfig(config: VoiceConfig, ctx: Context?, rawPacket: ByteArray?) {
-        currentConfig = config
-        if (rawPacket != null && ctx != null && VoiceConfig.isValidPacket(rawPacket)) {
-            try {
-                // Atomic mirror into target cacheDir so Zygisk native hooks hot-reload immediately
-                val tmp = File(ctx.cacheDir, "$APP_CACHE_LIVE_CONFIG.tmp")
-                val dest = File(ctx.cacheDir, APP_CACHE_LIVE_CONFIG)
-                tmp.writeBytes(rawPacket)
-                tmp.renameTo(dest)
-            } catch (_: Throwable) {
-            }
+    private fun applyConfig(config: VoiceConfig, ctx: Context?) {
+        // Monotonicity guard: never let an older config rollback a newer sequence
+        val prev = currentConfig
+        if (config.sequence < prev.sequence && loadedOnce.get()) {
+            return
         }
-        val snapshot = synchronized(lock) { listeners.toList() }
-        snapshot.forEach { cb ->
-            try {
-                cb(config)
-            } catch (_: Throwable) {
+        currentConfig = config
+
+        if (ctx != null) {
+            val packet = config.toPacketBytes()
+            if (VoiceConfig.isValidPacket(packet)) {
+                synchronized(fileWriteLock) {
+                    try {
+                        val dest = File(ctx.cacheDir, APP_CACHE_LIVE_CONFIG)
+                        val tmp = File(ctx.cacheDir, "$APP_CACHE_LIVE_CONFIG.${Thread.currentThread().id}.tmp")
+                        tmp.writeBytes(packet)
+                        if (!tmp.renameTo(dest)) {
+                            dest.writeBytes(packet)
+                            tmp.delete()
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
     }

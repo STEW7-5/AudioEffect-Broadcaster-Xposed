@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -19,12 +20,12 @@ constexpr uint32_t kFlagVocalPolish   = 1u << 6; // High-pass + compressor + ant
 
 enum class PresetId : uint32_t {
     NORMAL         = 0,
-    SOFT_LIFT      = 1,  // Gentle natural lift + anti-rasp + anti-hiss
-    BRIGHT_CLEAN   = 2,  // Crisp elevated voice, polished
-    FEMALE         = 3,  // Natural soft female voice
-    BROADCAST      = 4,  // Warm podcast / radio host
+    SOFT_LIFT      = 1,
+    BRIGHT_CLEAN   = 2,
+    FEMALE         = 3,
+    BROADCAST      = 4,
     DEEP           = 5,
-    YOUTHFUL       = 6,  // Slightly higher youthful tone
+    YOUTHFUL       = 6,
     CHIPMUNK       = 7,
     HELIUM         = 8,
     ROBOT          = 9,
@@ -79,11 +80,10 @@ struct VoiceConfigPacket {
     float gainDb;              // -12..+18 dB (124)
     float wetMix;              // 0.0 .. 1.0 (128)
 
-    // Dedicated Natural Lift & Anti-Rasp / Anti-Hiss Polish System
-    float softLiftAmount;      // 0.0 .. 1.0 (adds smooth +0..+3.5st lift + clarity) (132)
-    float deRaspAmount;        // 0.0 .. 1.0 (tames throat rasp / nasal harshness 1.6-2.9kHz) (136)
-    float deEssAmount;         // 0.0 .. 1.0 (dynamic sibilance & hiss ducking 4.8-9kHz) (140)
-    float hissCutAmount;       // 0.0 .. 1.0 (smooth high-frequency fizz/air ceiling) (144)
+    float softLiftAmount;      // 0.0 .. 1.0 (132)
+    float deRaspAmount;        // 0.0 .. 1.0 (136)
+    float deEssAmount;         // 0.0 .. 1.0 (140)
+    float hissCutAmount;       // 0.0 .. 1.0 (144)
 
     uint32_t checksum;         // FNV-1a over all preceding bytes (148)
 };
@@ -108,9 +108,20 @@ inline void finalizeConfig(VoiceConfigPacket& pkt) {
     pkt.checksum = computeConfigChecksum(pkt);
 }
 
+inline bool areConfigFloatsFinite(const VoiceConfigPacket& pkt) {
+    const float* f = &pkt.pitchSemitones;
+    constexpr size_t count = (offsetof(VoiceConfigPacket, checksum) -
+                              offsetof(VoiceConfigPacket, pitchSemitones)) / sizeof(float);
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(f[i])) return false;
+    }
+    return true;
+}
+
 inline bool isConfigValid(const VoiceConfigPacket& pkt) {
     if (pkt.magic != kConfigMagic || pkt.version != kConfigVersion) return false;
-    return computeConfigChecksum(pkt) == pkt.checksum;
+    if (computeConfigChecksum(pkt) != pkt.checksum) return false;
+    return areConfigFloatsFinite(pkt);
 }
 
 inline VoiceConfigPacket makeDefaultConfig() {
@@ -118,11 +129,15 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.magic = kConfigMagic;
     p.version = kConfigVersion;
     p.flags = kFlagZeroLeak | kFlagVocalPolish;
-    p.presetId = static_cast<uint32_t>(PresetId::NORMAL);
+    p.presetId = static_cast<uint32_t>(PresetId::SOFT_LIFT);
     p.sequence = 1;
     p.pitchSemitones = 0.0f;
-    p.formantShift = 0.0f;
-    for (float& b : p.eqBandsDb) b = 0.0f;
+    p.formantShift = 0.20f;
+    p.eqBandsDb[0] = -2.0f;
+    p.eqBandsDb[1] = 1.2f;
+    p.eqBandsDb[2] = 0.0f;
+    p.eqBandsDb[3] = 1.5f;
+    p.eqBandsDb[4] = -1.5f;
     p.robotFreqHz = 0.0f;
     p.robotMix = 0.0f;
     p.echoDelayMs = 0.0f;
@@ -141,12 +156,12 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.whisperMix = 0.0f;
     p.subOctaveMix = 0.0f;
     p.noiseGateDb = -80.0f;
-    p.gainDb = 0.0f;
+    p.gainDb = 1.2f;
     p.wetMix = 1.0f;
-    p.softLiftAmount = 0.0f;
-    p.deRaspAmount = 0.35f;
-    p.deEssAmount = 0.35f;
-    p.hissCutAmount = 0.25f;
+    p.softLiftAmount = 0.52f;
+    p.deRaspAmount = 0.78f;
+    p.deEssAmount = 0.82f;
+    p.hissCutAmount = 0.58f;
     p.checksum = computeConfigChecksum(p);
     return p;
 }

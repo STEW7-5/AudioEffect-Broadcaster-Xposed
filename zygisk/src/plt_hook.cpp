@@ -3,12 +3,11 @@
 #include <android/log.h>
 #include <cstdint>
 #include <cstring>
+#include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
 #include <sys/mman.h>
 #include <unistd.h>
-
-#define LOG_TAG "VoiceForgeZygisk"
 
 namespace vf_plt {
 
@@ -37,30 +36,43 @@ using Elf_Rela = Elf32_Rela;
 #if defined(__aarch64__)
 constexpr uint32_t kRelJumpSlot = R_AARCH64_JUMP_SLOT;
 constexpr uint32_t kRelGlobDat  = R_AARCH64_GLOB_DAT;
-constexpr uint32_t kRelAbs      = R_AARCH64_ABS64;
 #elif defined(__arm__)
 constexpr uint32_t kRelJumpSlot = R_ARM_JUMP_SLOT;
 constexpr uint32_t kRelGlobDat  = R_ARM_GLOB_DAT;
-constexpr uint32_t kRelAbs      = R_ARM_ABS32;
 #elif defined(__x86_64__)
 constexpr uint32_t kRelJumpSlot = R_X86_64_JUMP_SLOT;
 constexpr uint32_t kRelGlobDat  = R_X86_64_GLOB_DAT;
-constexpr uint32_t kRelAbs      = R_X86_64_64;
 #elif defined(__i386__)
 constexpr uint32_t kRelJumpSlot = R_386_JMP_SLOT;
 constexpr uint32_t kRelGlobDat  = R_386_GLOB_DAT;
-constexpr uint32_t kRelAbs      = R_386_32;
 #else
 constexpr uint32_t kRelJumpSlot = 0;
 constexpr uint32_t kRelGlobDat  = 0;
-constexpr uint32_t kRelAbs      = 0;
 #endif
 
+// Only hook PLT/GOT entries — never R_*_ABS* which can live in RX/RO sections or carry addends.
 inline bool isInterestingRelType(uint32_t type) {
-    return type == kRelJumpSlot || type == kRelGlobDat || type == kRelAbs;
+    return type == kRelJumpSlot || type == kRelGlobDat;
 }
 
-inline bool shouldSkipLibrary(const char* name, const char* skipLibName) {
+void* getSelfBaseAddress() {
+    static void* cached = []() -> void* {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(&getSelfBaseAddress), &info) != 0) {
+            return info.dli_fbase;
+        }
+        return nullptr;
+    }();
+    return cached;
+}
+
+inline bool shouldSkipLibrary(const dl_phdr_info* info, const char* skipLibName) {
+    const char* name = info->dlpi_name;
+    // Always skip our own Zygisk module by actual mapped base address (works for arm64-v8a.so / memfd:!)
+    void* selfBase = getSelfBaseAddress();
+    if (selfBase != nullptr && reinterpret_cast<void*>(info->dlpi_addr) == selfBase) {
+        return true;
+    }
     if (!name || name[0] == '\0') return true;
     if (std::strstr(name, "libvoiceforge_zygisk") != nullptr) return true;
     if (std::strstr(name, "libzygisk") != nullptr) return true;
@@ -69,43 +81,104 @@ inline bool shouldSkipLibrary(const char* name, const char* skipLibName) {
     if (std::strstr(name, "libdl.so") != nullptr) return true;
     if (std::strstr(name, "linker") != nullptr) return true;
     if (std::strstr(name, "libart.so") != nullptr) return true;
+    if (std::strstr(name, "libnativeloader.so") != nullptr) return true;
+    if (std::strstr(name, "libandroid_runtime.so") != nullptr) return true;
+    if (std::strstr(name, "libopenjdk") != nullptr) return true;
+    if (std::strstr(name, "libaaudio.so") != nullptr) return true;
+    if (std::strstr(name, "libOpenSLES.so") != nullptr) return true;
+    if (std::strstr(name, "libwilhelm.so") != nullptr) return true;
     if (std::strstr(name, "[vdso]") != nullptr) return true;
     if (skipLibName && std::strstr(name, skipLibName) != nullptr) return true;
     return false;
 }
 
-bool replaceSlot(void** slot, void* newFunc, void** origOut) {
-    if (!slot || *slot == newFunc) return false;
+struct AddrRange {
+    uintptr_t start;
+    uintptr_t end;
+    int prot;
+};
+
+int getOriginalProtForAddress(const dl_phdr_info* info, uintptr_t addr, bool& inRelro, bool& isExec) {
+    uintptr_t loadBias = static_cast<uintptr_t>(info->dlpi_addr);
+    inRelro = false;
+    isExec = false;
+    int prot = PROT_READ | PROT_WRITE;
+    bool foundLoad = false;
+
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const auto& ph = info->dlpi_phdr[i];
+        uintptr_t start = loadBias + static_cast<uintptr_t>(ph.p_vaddr);
+        uintptr_t end = start + static_cast<uintptr_t>(ph.p_memsz);
+        if (addr >= start && addr + sizeof(void*) <= end) {
+            if (ph.p_type == PT_LOAD) {
+                foundLoad = true;
+                prot = 0;
+                if (ph.p_flags & PF_R) prot |= PROT_READ;
+                if (ph.p_flags & PF_W) prot |= PROT_WRITE;
+                if (ph.p_flags & PF_X) { prot |= PROT_EXEC; isExec = true; }
+            } else if (ph.p_type == PT_GNU_RELRO) {
+                inRelro = true;
+            }
+        }
+    }
+    if (!foundLoad) return -1;
+    if (inRelro) {
+        prot = PROT_READ; // RELRO pages are sealed read-only after relocation
+    }
+    return prot;
+}
+
+bool replaceSlot(const dl_phdr_info* info, void** slot, void* newFunc, void** origOut) {
+    if (!slot) return false;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
+    bool inRelro = false;
+    bool isExec = false;
+    int origProt = getOriginalProtForAddress(info, addr, inRelro, isExec);
+    // Never touch unmapped/XOM/executable segments
+    if (origProt < 0 || isExec || (origProt & PROT_READ) == 0) return false;
+
+    void* current = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (current == newFunc) return false;
+
     long pageSize = sysconf(_SC_PAGESIZE);
     if (pageSize <= 0) pageSize = 4096;
-    uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
-    uintptr_t pageStart = addr & ~(static_cast<uintptr_t>(pageSize) - 1u);
+    uintptr_t mask = static_cast<uintptr_t>(pageSize) - 1u;
+    uintptr_t pageStart = addr & ~mask;
+    uintptr_t pageEnd = (addr + sizeof(void*) + mask) & ~mask;
+    size_t len = static_cast<size_t>(pageEnd - pageStart);
 
-    if (mprotect(reinterpret_cast<void*>(pageStart), static_cast<size_t>(pageSize),
-                 PROT_READ | PROT_WRITE) != 0) {
-        return false;
+    bool needMprotect = (origProt & PROT_WRITE) == 0;
+    if (needMprotect) {
+        if (mprotect(reinterpret_cast<void*>(pageStart), len, origProt | PROT_WRITE) != 0) {
+            return false;
+        }
     }
 
-    if (origOut && *origOut == nullptr && *slot != nullptr) {
-        *origOut = *slot;
+    if (origOut && *origOut == nullptr && current != nullptr) {
+        *origOut = current;
     }
-    *slot = newFunc;
-    __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + 1));
+    __atomic_store_n(slot, newFunc, __ATOMIC_RELEASE);
+
+    if (needMprotect) {
+        mprotect(reinterpret_cast<void*>(pageStart), len, origProt);
+    }
     return true;
 }
 
 template <typename RelType>
 int patchRelTable(
-    uintptr_t baseAddr,
+    const dl_phdr_info* info,
+    uintptr_t loadBias,
     const RelType* rels,
     size_t relSizeBytes,
     const Elf_Sym* symTab,
     const char* strTab,
+    size_t strSz,
     const char* targetSym,
     void* newFunc,
     void** origOut
 ) {
-    if (!rels || relSizeBytes == 0 || !symTab || !strTab) return 0;
+    if (!rels || relSizeBytes == 0 || !symTab || !strTab || strSz == 0) return 0;
     size_t count = relSizeBytes / sizeof(RelType);
     int patched = 0;
 
@@ -114,11 +187,14 @@ int patchRelTable(
         uint32_t rType  = ELF_R_TYPE(rels[i].r_info);
         if (symIdx == 0 || !isInterestingRelType(rType)) continue;
 
-        const char* symName = strTab + symTab[symIdx].st_name;
+        uint32_t nameOff = symTab[symIdx].st_name;
+        if (static_cast<size_t>(nameOff) >= strSz) continue;
+
+        const char* symName = strTab + nameOff;
         if (std::strcmp(symName, targetSym) != 0) continue;
 
-        auto** slot = reinterpret_cast<void**>(baseAddr + rels[i].r_offset);
-        if (replaceSlot(slot, newFunc, origOut)) {
+        auto** slot = reinterpret_cast<void**>(loadBias + static_cast<uintptr_t>(rels[i].r_offset));
+        if (replaceSlot(info, slot, newFunc, origOut)) {
             ++patched;
         }
     }
@@ -131,22 +207,26 @@ int patchDynamicObject(
     void* newFunc,
     void** origOut
 ) {
-    // dlpi_addr is the exact load bias (slide) computed by Bionic linker for PIE/shared ELFs.
     uintptr_t loadBias = static_cast<uintptr_t>(info->dlpi_addr);
     const Elf_Dyn* dyn = nullptr;
+    size_t dynMemSz = 0;
     uintptr_t minVaddr = ~static_cast<uintptr_t>(0);
+    bool hasLoad = false;
 
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
         const auto& ph = info->dlpi_phdr[i];
-        if (ph.p_type == PT_LOAD && ph.p_vaddr < minVaddr) {
-            minVaddr = static_cast<uintptr_t>(ph.p_vaddr);
+        if (ph.p_type == PT_LOAD) {
+            hasLoad = true;
+            if (static_cast<uintptr_t>(ph.p_vaddr) < minVaddr) {
+                minVaddr = static_cast<uintptr_t>(ph.p_vaddr);
+            }
         } else if (ph.p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const Elf_Dyn*>(loadBias + ph.p_vaddr);
+            dyn = reinterpret_cast<const Elf_Dyn*>(loadBias + static_cast<uintptr_t>(ph.p_vaddr));
+            dynMemSz = static_cast<size_t>(ph.p_memsz);
         }
     }
-    if (!dyn) return 0;
+    if (!hasLoad || !dyn || dynMemSz < sizeof(Elf_Dyn)) return 0;
 
-    // Convert a DT_* pointer entry safely (handles both absolute relocated and relative vaddr values)
     auto resolveDynPtr = [loadBias, minVaddr](uintptr_t val) -> uintptr_t {
         if (val == 0) return 0;
         if (loadBias != 0 && val >= loadBias + minVaddr) return val;
@@ -155,6 +235,7 @@ int patchDynamicObject(
 
     const Elf_Sym* symTab = nullptr;
     const char* strTab = nullptr;
+    size_t strSz = 0;
     const void* jmprel = nullptr;
     size_t jmprelSize = 0;
     int pltRelType = 0;
@@ -163,13 +244,17 @@ int patchDynamicObject(
     const Elf_Rela* rela = nullptr;
     size_t relaSize = 0;
 
-    for (const Elf_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+    const Elf_Dyn* dynEnd = dyn + (dynMemSz / sizeof(Elf_Dyn));
+    for (const Elf_Dyn* d = dyn; d < dynEnd && d->d_tag != DT_NULL; ++d) {
         switch (d->d_tag) {
             case DT_SYMTAB:
                 symTab = reinterpret_cast<const Elf_Sym*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
                 break;
             case DT_STRTAB:
                 strTab = reinterpret_cast<const char*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
+                break;
+            case DT_STRSZ:
+                strSz = static_cast<size_t>(d->d_un.d_val);
                 break;
             case DT_JMPREL:
                 jmprel = reinterpret_cast<const void*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
@@ -197,23 +282,23 @@ int patchDynamicObject(
         }
     }
 
-    if (!symTab || !strTab) return 0;
+    if (!symTab || !strTab || strSz == 0) return 0;
 
     int patched = 0;
     if (jmprel && jmprelSize > 0) {
         if (pltRelType == DT_RELA) {
-            patched += patchRelTable(loadBias, static_cast<const Elf_Rela*>(jmprel),
-                                     jmprelSize, symTab, strTab, targetSym, newFunc, origOut);
+            patched += patchRelTable(info, loadBias, static_cast<const Elf_Rela*>(jmprel),
+                                     jmprelSize, symTab, strTab, strSz, targetSym, newFunc, origOut);
         } else if (pltRelType == DT_REL) {
-            patched += patchRelTable(loadBias, static_cast<const Elf_Rel*>(jmprel),
-                                     jmprelSize, symTab, strTab, targetSym, newFunc, origOut);
+            patched += patchRelTable(info, loadBias, static_cast<const Elf_Rel*>(jmprel),
+                                     jmprelSize, symTab, strTab, strSz, targetSym, newFunc, origOut);
         }
     }
     if (rel && relSize > 0) {
-        patched += patchRelTable(loadBias, rel, relSize, symTab, strTab, targetSym, newFunc, origOut);
+        patched += patchRelTable(info, loadBias, rel, relSize, symTab, strTab, strSz, targetSym, newFunc, origOut);
     }
     if (rela && relaSize > 0) {
-        patched += patchRelTable(loadBias, rela, relaSize, symTab, strTab, targetSym, newFunc, origOut);
+        patched += patchRelTable(info, loadBias, rela, relaSize, symTab, strTab, strSz, targetSym, newFunc, origOut);
     }
 
     return patched;
@@ -230,9 +315,8 @@ struct IterContext {
 
 int phdrCallback(struct dl_phdr_info* info, size_t, void* data) {
     auto* ctx = static_cast<IterContext*>(data);
-    const char* name = info->dlpi_name;
-    if (shouldSkipLibrary(name, ctx->skipLibName)) return 0;
-    if (ctx->onlyLibPath && std::strstr(name, ctx->onlyLibPath) == nullptr) return 0;
+    if (shouldSkipLibrary(info, ctx->skipLibName)) return 0;
+    if (ctx->onlyLibPath && std::strstr(info->dlpi_name, ctx->onlyLibPath) == nullptr) return 0;
 
     ctx->totalPatched += patchDynamicObject(info, ctx->symbolName, ctx->newFunc, ctx->origOut);
     return 0;

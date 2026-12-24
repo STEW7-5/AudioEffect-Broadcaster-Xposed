@@ -17,6 +17,7 @@
 
 # Keep exported ContentProvider
 -keep class me.express016.audioeffectbroadcasterxposed.data.ipc.ConfigProvider {
+    public <init>();
     public *;
 }
 

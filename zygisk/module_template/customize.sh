@@ -5,7 +5,7 @@ ui_print "****************************************"
 ui_print "- Preparing /data/adb/voiceforge directory..."
 
 mkdir -p /data/adb/voiceforge
-chmod 755 /data/adb/voiceforge
+chmod 700 /data/adb/voiceforge
 
 if [ ! -f /data/adb/voiceforge/targets.txt ]; then
   cat << 'EOF' > /data/adb/voiceforge/targets.txt
@@ -20,8 +20,10 @@ com.facebook.orca
 com.snapchat.android
 com.instagram.android
 EOF
-  chmod 644 /data/adb/voiceforge/targets.txt
+  chmod 600 /data/adb/voiceforge/targets.txt
 fi
 
+[ -f /data/adb/voiceforge/config.bin ] && chmod 600 /data/adb/voiceforge/config.bin
+
 ui_print "- Installed! Enable VoiceForge in LSPosed as well."
-ui_print "- Reboot to activate Zygisk native AAudio hooks."
+ui_print "- Reboot to activate Zygisk native AAudio/OpenSL hooks."

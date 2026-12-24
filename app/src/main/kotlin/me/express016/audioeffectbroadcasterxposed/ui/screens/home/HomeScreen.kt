@@ -1,7 +1,10 @@
 package me.express016.audioeffectbroadcasterxposed.ui.screens.home
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -29,6 +32,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.BottomSheetDefaults
@@ -38,11 +43,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -51,7 +54,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,12 +72,17 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.express016.audioeffectbroadcasterxposed.BuildConfig
 import me.express016.audioeffectbroadcasterxposed.R
@@ -112,23 +124,42 @@ fun HomeScreen(
     val syncMessage by viewModel.syncMessage.collectAsStateWithLifecycle()
     val isPreviewRunning by viewModel.isPreviewRunning.collectAsStateWithLifecycle()
     val previewLevel by viewModel.previewLevel.collectAsStateWithLifecycle()
+    val previewError by viewModel.previewError.collectAsStateWithLifecycle()
 
     var showAdvancedFx by remember { mutableStateOf(false) }
     var selectedCategory by remember { mutableStateOf(PresetCategory.ALL) }
+    var micPermissionDenied by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            // Release hardware microphone immediately when switching to Google Meet / WhatsApp!
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.stopPreview()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(previewError) {
+        previewError?.let {
+            viewModel.showInfoMessage(it)
+            viewModel.clearPreviewError()
+        }
+    }
 
     val micPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) viewModel.togglePreview()
-    }
-
-    val sheetState = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = {
-            if (it == SheetValue.Hidden) viewModel.dismissSheet()
-            true
+        if (granted) {
+            micPermissionDenied = false
+            viewModel.togglePreview()
+        } else {
+            micPermissionDenied = true
+            viewModel.showInfoMessage("يلزم منح إذن الميكروفون لتجربة صوتك مباشرة")
         }
-    )
+    }
 
     val lsposedActive = isModuleActive()
 
@@ -179,6 +210,44 @@ fun HomeScreen(
                 }
             }
 
+            // Permission denied quick recovery banner
+            item {
+                AnimatedVisibility(visible = micPermissionDenied) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = VfCrimson.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, VfCrimson.copy(alpha = 0.5f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "إذن الميكروفون مرفوض للمعاينة",
+                                color = VfTextPrimary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                        }
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VfCrimson)
+                            ) {
+                                Text("الإعدادات", color = VfCrimson, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2. Dual-layer Status Badges (LSPosed + Zygisk Native + Zero-Leak)
             item {
                 DualLayerStatusBar(
@@ -224,6 +293,12 @@ fun HomeScreen(
                     title = "قوائم الأصوات الجاهزة (19 نمطاً)",
                     trailing = config.preset.nameAr,
                     trailingColor = Color(config.preset.accentHex)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = config.preset.shortDesc,
+                    color = VfTextSecondary,
+                    fontSize = 12.sp
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 PresetCategoryChips(
@@ -323,9 +398,10 @@ fun HomeScreen(
         }
 
         if (viewModel.currentSheet != SheetType.NONE) {
+            val modalSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ModalBottomSheet(
                 onDismissRequest = { viewModel.dismissSheet() },
-                sheetState = sheetState,
+                sheetState = modalSheetState,
                 containerColor = VfSurface,
                 dragHandle = { BottomSheetDefaults.DragHandle(width = 56.dp, color = VfBorder) }
             ) {
@@ -612,16 +688,20 @@ private fun LiveWaveformMeter(
     muted: Boolean,
     color: Color
 ) {
-    val infinite = rememberInfiniteTransition(label = "wave")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.28318f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phase"
-    )
+    val phase = if (active && !muted) {
+        val infinite = rememberInfiniteTransition(label = "wave")
+        infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 6.28318f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "phase"
+        ).value
+    } else {
+        0f
+    }
 
     Canvas(
         modifier = Modifier
@@ -747,15 +827,14 @@ private fun PresetCategoryChips(
     selected: PresetCategory,
     onSelect: (PresetCategory) -> Unit
 ) {
-    Row(
+    LazyRow(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        PresetCategory.entries.forEach { cat ->
+        items(items = PresetCategory.entries, key = { it.name }) { cat ->
             val isActive = cat == selected
             Surface(
                 modifier = Modifier
-                    .weight(1f)
                     .clip(RoundedCornerShape(12.dp))
                     .clickable { onSelect(cat) },
                 shape = RoundedCornerShape(12.dp),
@@ -765,19 +844,14 @@ private fun PresetCategoryChips(
                     color = if (isActive) VfCyan else VfBorder
                 )
             ) {
-                Box(
-                    modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = cat.titleAr,
-                        color = if (isActive) VfCyan else VfTextSecondary,
-                        fontSize = 10.sp,
-                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Text(
+                    text = cat.titleAr,
+                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 14.dp),
+                    color = if (isActive) VfCyan else VfTextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1
+                )
             }
         }
     }
@@ -1279,24 +1353,39 @@ private fun StudioSlider(
     accent: Color,
     onValueChange: (Float) -> Unit
 ) {
+    var dragging by remember { mutableStateOf(false) }
+    var localValue by remember(value) { mutableFloatStateOf(value.coerceIn(range.start, range.endInclusive)) }
+    val displayVal = if (dragging) localValue else value.coerceIn(range.start, range.endInclusive)
+
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(label, color = VfTextSecondary, fontSize = 12.sp)
-            Text(valueText, color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            // Isolate numeric units in LTR so Arabic BiDi never flips "-4.2 st"
+            Text("\u2066$valueText\u2069", color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
-        Slider(
-            value = value.coerceIn(range.start, range.endInclusive),
-            onValueChange = onValueChange,
-            valueRange = range,
-            colors = SliderDefaults.colors(
-                thumbColor = accent,
-                activeTrackColor = accent,
-                inactiveTrackColor = VfSurfaceHigh
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Slider(
+                value = displayVal,
+                onValueChange = { next ->
+                    dragging = true
+                    localValue = next
+                    onValueChange(next)
+                },
+                onValueChangeFinished = {
+                    dragging = false
+                    onValueChange(localValue)
+                },
+                valueRange = range,
+                colors = SliderDefaults.colors(
+                    thumbColor = accent,
+                    activeTrackColor = accent,
+                    inactiveTrackColor = VfSurfaceHigh
+                )
             )
-        )
+        }
     }
 }
 

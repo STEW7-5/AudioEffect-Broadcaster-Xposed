@@ -49,7 +49,6 @@
             android:name=".data.ipc.ConfigProvider"
             android:authorities="me.express016.audioeffectbroadcasterxposed.config"
             android:exported="true"
-            android:grantUriPermissions="true"
             tools:ignore="ExportedContentProvider" />
 
     </application>

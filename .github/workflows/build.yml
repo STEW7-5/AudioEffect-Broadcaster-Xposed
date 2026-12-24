@@ -7,6 +7,13 @@ on:
     branches: [dev, main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-android:
     name: Build LSPosed APK & Zygisk Module
@@ -30,8 +37,6 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
           SDKMANAGER="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
-          echo "Using sdkmanager: $SDKMANAGER"
-
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           "$SDKMANAGER" --install \
             "platforms;android-36" \
@@ -42,38 +47,55 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android App APK (Debug & Release)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+      - name: Build Android App APK (Debug & Release) & Unit Tests
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug assembleRelease --stacktrace
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
 
-      - name: Build Zygisk Native Module (arm64-v8a, armeabi-v7a, x86_64)
+      - name: Build & Verify Zygisk Native Module (arm64-v8a, armeabi-v7a, x86_64)
         env:
           NDK_DIR: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
           CMAKE_BIN: ${{ env.ANDROID_SDK_ROOT }}/cmake/3.22.1/bin/cmake
+          NINJA_BIN: ${{ env.ANDROID_SDK_ROOT }}/cmake/3.22.1/bin/ninja
+          READELF_BIN: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf
+          NM_BIN: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm
         run: |
           set -euo pipefail
+          VERSION="$(grep '^version=' zygisk/module_template/module.prop | cut -d= -f2)"
+          ZIP_NAME="VoiceForge-Zygisk-${VERSION}.zip"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
           STAGE="$GITHUB_WORKSPACE/build_zygisk_stage"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/zygisk"
           cp -r zygisk/module_template/* "$STAGE/"
+          chmod 755 "$STAGE/META-INF/com/google/android/update-binary"
 
           for ABI in arm64-v8a armeabi-v7a x86_64; do
             OUT="$GITHUB_WORKSPACE/build_zygisk_$ABI"
             rm -rf "$OUT"
             "$CMAKE_BIN" -S zygisk -B "$OUT" -G Ninja \
+              -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
               -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
               -DANDROID_ABI="$ABI" \
               -DANDROID_PLATFORM=android-24 \
               -DCMAKE_BUILD_TYPE=Release
             "$CMAKE_BIN" --build "$OUT" -j"$(nproc)"
-            cp "$OUT/libvoiceforge_zygisk.so" "$STAGE/zygisk/${ABI}.so"
+            SO="$OUT/libvoiceforge_zygisk.so"
+
+            # Verify mandatory Zygisk exports are visible
+            "$NM_BIN" -D "$SO" | grep -q 'zygisk_module_entry'
+            "$NM_BIN" -D "$SO" | grep -q 'zygisk_companion_entry'
+            # Verify 16 KB ELF LOAD alignment for Android 15/16
+            echo "=== LOAD segments ($ABI) ==="
+            "$READELF_BIN" -l "$SO" | grep -E 'LOAD|Align' | head -n 10
+
+            cp "$SO" "$STAGE/zygisk/${ABI}.so"
           done
 
-          (cd "$STAGE" && zip -r9 "$GITHUB_WORKSPACE/VoiceForge-Zygisk-v3.0.0.zip" .)
-          ls -lh "$GITHUB_WORKSPACE/VoiceForge-Zygisk-v3.0.0.zip"
+          (cd "$STAGE" && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+          unzip -l "$GITHUB_WORKSPACE/$ZIP_NAME"
+          ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
 
       - name: Upload LSPosed APK Artifacts
         uses: actions/upload-artifact@v4
@@ -87,4 +109,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VoiceForge-Zygisk-Module
-          path: VoiceForge-Zygisk-v3.0.0.zip
+          path: ${{ env.ZIP_NAME }}

@@ -17,18 +17,25 @@ target_include_directories(voiceforge_zygisk PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+# Do NOT use -ffast-math: it compiles out std::isfinite() NaN/Inf guards!
 target_compile_options(voiceforge_zygisk PRIVATE
     -O3
-    -ffast-math
+    -fno-math-errno
+    -fno-trapping-math
     -fvisibility=hidden
     -fvisibility-inlines-hidden
     -Wall
 )
 
-# Mandatory 16 KB ELF page alignment for Android 15/16+ (API 35/36)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(voiceforge_zygisk PRIVATE -mbranch-protection=standard)
+endif()
+
+# Mandatory 16 KB ELF page alignment + full RELRO for Android 15/16+ (API 35/36)
 target_link_options(voiceforge_zygisk PRIVATE
     -Wl,--exclude-libs,ALL
     -Wl,-z,max-page-size=16384
+    -Wl,-z,relro,-z,now
 )
 
 target_link_libraries(voiceforge_zygisk

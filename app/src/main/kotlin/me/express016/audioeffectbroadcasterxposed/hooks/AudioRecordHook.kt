@@ -15,17 +15,20 @@ import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Per-AudioRecord DSP processor holder.
- * Prefers [NativeDsp] (C++17 libvoiceforge_dsp.so) when loadable inside the target process,
- * otherwise transparently runs [KotlinDspEngine] so LSPosed-only devices still get full DSP.
+ * Thread-safe per-AudioRecord DSP processor holder.
+ * Guards NativeDsp handle lifecycle with a lock so release() never triggers use-after-free
+ * or double-free while a capture thread is executing read().
  */
 private class RecordDspSession(
     private val sampleRate: Int,
-    private val channels: Int
+    val channels: Int,
+    val encoding: Int
 ) {
-    private val nativeHandle: Long = if (NativeDsp.isAvailable) {
+    private val lock = Any()
+    private var nativeHandle: Long = if (NativeDsp.isAvailable) {
         try {
             NativeDsp.nativeCreate().also { h ->
                 if (h != 0L) NativeDsp.nativePrepare(h, sampleRate, channels)
@@ -37,17 +40,15 @@ private class RecordDspSession(
         0L
     }
 
+    private var released = false
     private val kotlinEngine = KotlinDspEngine().apply {
         prepare(sampleRate, channels)
     }
 
-    @Volatile
     private var lastSeq: Int = -1
-
-    @Volatile
     private var lastFlags: Int = -1
 
-    private fun syncConfig(cfg: VoiceConfig) {
+    private fun syncConfigLocked(cfg: VoiceConfig) {
         val flags = cfg.flags()
         if (cfg.sequence == lastSeq && flags == lastFlags) return
         lastSeq = cfg.sequence
@@ -59,83 +60,128 @@ private class RecordDspSession(
     }
 
     fun processShorts(buf: ShortArray, offset: Int, count: Int, cfg: VoiceConfig) {
-        syncConfig(cfg)
-        if (nativeHandle != 0L) {
-            NativeDsp.nativeProcessPcm16(nativeHandle, buf, offset, count, channels)
-        } else {
-            kotlinEngine.processPcm16(buf, offset, count)
+        synchronized(lock) {
+            if (released) return
+            syncConfigLocked(cfg)
+            if (nativeHandle != 0L) {
+                NativeDsp.nativeProcessPcm16(nativeHandle, buf, offset, count, channels)
+            } else {
+                kotlinEngine.processPcm16(buf, offset, count, channels)
+            }
         }
     }
 
-    fun processBytesPcm16(buf: ByteArray, offset: Int, sizeBytes: Int, cfg: VoiceConfig) {
-        syncConfig(cfg)
-        if (nativeHandle != 0L) {
-            NativeDsp.nativeProcessPcm16Bytes(nativeHandle, buf, offset, sizeBytes, channels)
-        } else {
-            kotlinEngine.processPcm16Bytes(buf, offset, sizeBytes)
+    fun processBytes(buf: ByteArray, offset: Int, sizeBytes: Int, cfg: VoiceConfig) {
+        synchronized(lock) {
+            if (released) return
+            syncConfigLocked(cfg)
+            when (encoding) {
+                AudioFormat.ENCODING_PCM_8BIT -> {
+                    kotlinEngine.processByteBuffer(ByteBuffer.wrap(buf), offset, sizeBytes, encoding, channels)
+                }
+                AudioFormat.ENCODING_PCM_FLOAT -> {
+                    kotlinEngine.processByteBuffer(ByteBuffer.wrap(buf), offset, sizeBytes, encoding, channels)
+                }
+                AudioFormat.ENCODING_PCM_16BIT -> {
+                    if (nativeHandle != 0L) {
+                        NativeDsp.nativeProcessPcm16Bytes(nativeHandle, buf, offset, sizeBytes, channels)
+                    } else {
+                        kotlinEngine.processPcm16Bytes(buf, offset, sizeBytes, channels)
+                    }
+                }
+                else -> {
+                    // Unsupported packed format (24/32-bit int): fail-closed zero-leak!
+                    if (cfg.zeroLeak || cfg.muteMic) {
+                        val end = (offset.toLong() + sizeBytes).coerceAtMost(buf.size.toLong()).toInt()
+                        if (end > offset.coerceAtLeast(0)) buf.fill(0, offset.coerceAtLeast(0), end)
+                    }
+                }
+            }
         }
     }
 
     fun processFloats(buf: FloatArray, offset: Int, count: Int, cfg: VoiceConfig) {
-        syncConfig(cfg)
-        if (nativeHandle != 0L) {
-            NativeDsp.nativeProcessFloat(nativeHandle, buf, offset, count, channels)
-        } else {
-            kotlinEngine.processFloat(buf, offset, count)
+        synchronized(lock) {
+            if (released) return
+            syncConfigLocked(cfg)
+            if (nativeHandle != 0L) {
+                NativeDsp.nativeProcessFloat(nativeHandle, buf, offset, count, channels)
+            } else {
+                kotlinEngine.processFloat(buf, offset, count, channels)
+            }
         }
     }
 
-    fun processByteBuffer(
-        buf: ByteBuffer,
-        offsetBytes: Int,
-        sizeBytes: Int,
-        encoding: Int,
-        cfg: VoiceConfig
-    ) {
-        syncConfig(cfg)
-        if (nativeHandle != 0L && buf.isDirect) {
-            NativeDsp.nativeProcessDirectBuffer(
-                nativeHandle, buf, offsetBytes, sizeBytes, channels, encoding
-            )
-        } else {
-            kotlinEngine.processByteBuffer(buf, offsetBytes, sizeBytes, encoding)
+    fun processByteBuffer(buf: ByteBuffer, sizeBytes: Int, cfg: VoiceConfig) {
+        synchronized(lock) {
+            if (released) return
+            syncConfigLocked(cfg)
+            // Per AOSP android_media_AudioRecord_readInDirectBuffer: JNI writes from offset 0!
+            if (nativeHandle != 0L && buf.isDirect) {
+                NativeDsp.nativeProcessDirectBuffer(
+                    nativeHandle, buf, 0, sizeBytes, channels, encoding
+                )
+            } else {
+                kotlinEngine.processByteBuffer(buf, 0, sizeBytes, encoding, channels)
+            }
         }
     }
 
     fun release() {
-        if (nativeHandle != 0L) {
+        val handleToDestroy: Long
+        synchronized(lock) {
+            released = true
+            handleToDestroy = nativeHandle
+            nativeHandle = 0L
+        }
+        if (handleToDestroy != 0L) {
             try {
-                NativeDsp.nativeDestroy(nativeHandle)
+                NativeDsp.nativeDestroy(handleToDestroy)
             } catch (_: Throwable) {
             }
         }
     }
 }
 
+private val hookedOnce = AtomicBoolean(false)
 private val sessions = Collections.synchronizedMap(WeakHashMap<AudioRecord, RecordDspSession>())
+private val readDepth = object : ThreadLocal<Int>() {
+    override fun initialValue(): Int = 0
+}
 
 private fun getSession(record: AudioRecord): RecordDspSession {
     synchronized(sessions) {
         sessions[record]?.let { return it }
         val sr = try { record.sampleRate.coerceIn(8000, 192000) } catch (_: Throwable) { 48000 }
-        val ch = try { record.channelCount.coerceIn(1, 2) } catch (_: Throwable) { 1 }
-        return RecordDspSession(sr, ch).also { sessions[record] = it }
+        val ch = try { record.channelCount.coerceAtLeast(1) } catch (_: Throwable) { 1 }
+        val enc = try { record.audioFormat } catch (_: Throwable) { AudioFormat.ENCODING_PCM_16BIT }
+        return RecordDspSession(sr, ch, enc).also { sessions[record] = it }
     }
 }
 
-/**
- * Fail-closed zero-leak mute helper: if DSP throws any exception while zeroLeak is active,
- * overwrite the captured audio buffer with silence instead of leaking raw microphone audio.
- */
-private fun zeroOutBuffer(arg: Any?, offset: Int, count: Int) {
+private fun zeroOutBuffer(arg: Any?, offset: Int, count: Int, encoding: Int) {
     try {
+        val start = offset.coerceAtLeast(0)
         when (arg) {
-            is ShortArray -> arg.fill(0, offset.coerceAtLeast(0), (offset + count).coerceAtMost(arg.size))
-            is ByteArray -> arg.fill(0, offset.coerceAtLeast(0), (offset + count).coerceAtMost(arg.size))
-            is FloatArray -> arg.fill(0f, offset.coerceAtLeast(0), (offset + count).coerceAtMost(arg.size))
+            is ShortArray -> {
+                val end = (start.toLong() + count).coerceAtMost(arg.size.toLong()).toInt()
+                if (end > start) arg.fill(0, start, end)
+            }
+            is ByteArray -> {
+                val fillVal: Byte = if (encoding == AudioFormat.ENCODING_PCM_8BIT) 128.toByte() else 0
+                val end = (start.toLong() + count).coerceAtMost(arg.size.toLong()).toInt()
+                if (end > start) arg.fill(fillVal, start, end)
+            }
+            is FloatArray -> {
+                val end = (start.toLong() + count).coerceAtMost(arg.size.toLong()).toInt()
+                if (end > start) arg.fill(0f, start, end)
+            }
             is ByteBuffer -> {
-                val end = (offset + count).coerceAtMost(arg.capacity())
-                for (i in offset.coerceAtLeast(0) until end) arg.put(i, 0)
+                if (!arg.isReadOnly) {
+                    val fillVal: Byte = if (encoding == AudioFormat.ENCODING_PCM_8BIT) 128.toByte() else 0
+                    val end = count.coerceAtMost(arg.capacity())
+                    for (i in 0 until end) arg.put(i, fillVal)
+                }
             }
         }
     } catch (_: Throwable) {
@@ -157,82 +203,77 @@ private fun handleAudioRecordRead(param: XC_MethodHook.MethodHookParam) {
     if (args.isEmpty()) return
 
     val firstArg = args[0]
-    val isByteBuffer = firstArg is ByteBuffer
-    val offset = if (isByteBuffer) {
-        (param.getObjectExtra(EXTRA_BB_START_POS) as? Int) ?: 0
-    } else {
-        (args.getOrNull(1) as? Int ?: 0)
-    }
+    val offset = if (firstArg is ByteBuffer) 0 else (args.getOrNull(1) as? Int ?: 0)
+    var enc = AudioFormat.ENCODING_PCM_16BIT
 
     try {
-        val encoding = try { record.audioFormat } catch (_: Throwable) { AudioFormat.ENCODING_PCM_16BIT }
         val session = getSession(record)
+        enc = session.encoding
 
         when (firstArg) {
-            is ShortArray -> {
-                session.processShorts(firstArg, offset, readResult, cfg)
-            }
-            is ByteArray -> {
-                if (encoding == AudioFormat.ENCODING_PCM_8BIT) {
-                    if (cfg.muteMic) {
-                        firstArg.fill(
-                            128.toByte(),
-                            offset.coerceAtLeast(0),
-                            (offset + readResult).coerceAtMost(firstArg.size)
-                        )
-                    } else {
-                        session.processByteBuffer(ByteBuffer.wrap(firstArg), offset, readResult, encoding, cfg)
-                    }
-                } else {
-                    session.processBytesPcm16(firstArg, offset, readResult, cfg)
-                }
-            }
-            is FloatArray -> {
-                session.processFloats(firstArg, offset, readResult, cfg)
-            }
-            is ByteBuffer -> {
-                // Per official Android AudioRecord.read(ByteBuffer, int) docs:
-                // reads write starting at position() and may NOT advance position()!
-                // We captured exact pre-read position in beforeHookedMethod.
-                session.processByteBuffer(firstArg, offset, readResult, encoding, cfg)
-            }
+            is ShortArray -> session.processShorts(firstArg, offset, readResult, cfg)
+            is ByteArray -> session.processBytes(firstArg, offset, readResult, cfg)
+            is FloatArray -> session.processFloats(firstArg, offset, readResult, cfg)
+            is ByteBuffer -> session.processByteBuffer(firstArg, readResult, cfg)
         }
     } catch (t: Throwable) {
         Log.e(TAG, "AudioRecord DSP error in ${HookConfigClient.currentPackageName}: ${t.message}")
-        if (cfg.zeroLeak) {
-            zeroOutBuffer(firstArg, offset, readResult)
+        if (cfg.zeroLeak || cfg.muteMic) {
+            zeroOutBuffer(firstArg, offset, readResult, enc)
         }
     }
 }
 
-private const val EXTRA_BB_START_POS = "vf_bb_start_pos"
-
 fun hookAudioRecord(lpparam: XC_LoadPackage.LoadPackageParam) {
+    // Shared boot ClassLoader: hook AudioRecord & MediaRecorder ONCE per process!
+    if (!hookedOnce.compareAndSet(false, true)) return
+
     try {
         val audioRecordCls = XposedHelpers.findClass("android.media.AudioRecord", lpparam.classLoader)
 
         val readHook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                val bb = param.args?.firstOrNull() as? ByteBuffer ?: return
-                param.setObjectExtra(EXTRA_BB_START_POS, bb.position())
+                readDepth.set((readDepth.get() ?: 0) + 1)
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
-                handleAudioRecordRead(param)
+                val depth = (readDepth.get() ?: 1) - 1
+                readDepth.set(depth.coerceAtLeast(0))
+                // Re-entrancy guard prevents double-processing if an OEM ROM delegates internally
+                if (depth == 0) {
+                    handleAudioRecordRead(param)
+                }
             }
         }
 
-        // Hook ALL AudioRecord.read overloads (API 23..36)
-        XposedBridge.hookAllMethods(audioRecordCls, "read", readHook)
+        // Hook ONLY the 4 terminal read(..., readMode) overloads (API 23..36) — avoids 2x double processing!
+        XposedHelpers.findAndHookMethod(
+            audioRecordCls, "read",
+            ByteArray::class.java, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, readHook
+        )
+        XposedHelpers.findAndHookMethod(
+            audioRecordCls, "read",
+            ShortArray::class.java, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, readHook
+        )
+        XposedHelpers.findAndHookMethod(
+            audioRecordCls, "read",
+            FloatArray::class.java, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, readHook
+        )
+        XposedHelpers.findAndHookMethod(
+            audioRecordCls, "read",
+            ByteBuffer::class.java, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, readHook
+        )
 
-        // Ensure config is initialized as soon as recording begins
         XposedBridge.hookAllMethods(audioRecordCls, "startRecording", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                HookConfigClient.ensureInitialized()
+                HookConfigClient.ensureInitialized(forceAsyncRefresh = true)
             }
         })
 
-        // Clean up native DSP handles on release
         XposedHelpers.findAndHookMethod(audioRecordCls, "release", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val record = param.thisObject as? AudioRecord ?: return
@@ -240,12 +281,11 @@ fun hookAudioRecord(lpparam: XC_LoadPackage.LoadPackageParam) {
             }
         })
 
-        Log.d(TAG, "Hooked AudioRecord mic pipeline for ${lpparam.packageName}")
+        Log.d(TAG, "Hooked AudioRecord terminal read overloads once for ${lpparam.packageName}")
     } catch (t: Throwable) {
         Log.e(TAG, "hookAudioRecord failed for ${lpparam.packageName}", t)
     }
 
-    // Anti-leak guard for MediaRecorder (which bypasses Java PCM read() buffers)
     try {
         val mediaRecorderCls = XposedHelpers.findClass(MediaRecorder::class.java.name, lpparam.classLoader)
         XposedHelpers.findAndHookMethod(mediaRecorderCls, "start", object : XC_MethodHook() {
@@ -254,7 +294,7 @@ fun hookAudioRecord(lpparam: XC_LoadPackage.LoadPackageParam) {
                 if (!HookConfigClient.shouldProcessCurrentApp()) return
                 val cfg = HookConfigClient.currentConfig
                 if (cfg.enabled && (cfg.blockMediaRecorder || cfg.muteMic)) {
-                    Log.w(TAG, "Blocked MediaRecorder.start() in ${lpparam.packageName} to prevent raw mic leak")
+                    Log.w(TAG, "Blocked MediaRecorder.start() in ${lpparam.packageName} (zero-leak guard)")
                     param.throwable = IllegalStateException("Microphone blocked by VoiceForge zero-leak guard")
                 }
             }

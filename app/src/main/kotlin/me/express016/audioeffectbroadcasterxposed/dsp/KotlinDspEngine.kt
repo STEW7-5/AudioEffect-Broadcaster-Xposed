@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -17,10 +18,14 @@ private class KtBiquad {
     var a1 = 0f; var a2 = 0f
     var z1 = 0f; var z2 = 0f
 
+    fun reset() { z1 = 0f; z2 = 0f }
+
     fun process(x: Float): Float {
         val y = b0 * x + z1
         z1 = b1 * x - a1 * y + z2
         z2 = b2 * x - a2 * y
+        if (abs(z1) < 1e-18f) z1 = 0f
+        if (abs(z2) < 1e-18f) z2 = 0f
         return y
     }
 
@@ -37,6 +42,38 @@ private class KtBiquad {
         b2 = (1f - alpha * a) * invA0
         a1 = (-2f * cosw) * invA0
         a2 = (1f - alpha / a) * invA0
+    }
+
+    fun setLowShelf(sr: Float, freq: Float, gainDb: Float) {
+        val f = freq.coerceIn(20f, sr * 0.45f)
+        val a = 10f.pow(gainDb / 40f)
+        val w0 = (2.0 * PI * f / sr).toFloat()
+        val cosw = cos(w0)
+        val sinw = sin(w0)
+        val sqrtA = sqrt(a)
+        val alpha = sinw * 0.70710678f
+        val invA0 = 1f / ((a + 1f) + (a - 1f) * cosw + 2f * sqrtA * alpha)
+        b0 = a * ((a + 1f) - (a - 1f) * cosw + 2f * sqrtA * alpha) * invA0
+        b1 = 2f * a * ((a - 1f) - (a + 1f) * cosw) * invA0
+        b2 = a * ((a + 1f) - (a - 1f) * cosw - 2f * sqrtA * alpha) * invA0
+        a1 = -2f * ((a - 1f) + (a + 1f) * cosw) * invA0
+        a2 = ((a + 1f) + (a - 1f) * cosw - 2f * sqrtA * alpha) * invA0
+    }
+
+    fun setHighShelf(sr: Float, freq: Float, gainDb: Float) {
+        val f = freq.coerceIn(20f, sr * 0.45f)
+        val a = 10f.pow(gainDb / 40f)
+        val w0 = (2.0 * PI * f / sr).toFloat()
+        val cosw = cos(w0)
+        val sinw = sin(w0)
+        val sqrtA = sqrt(a)
+        val alpha = sinw * 0.70710678f
+        val invA0 = 1f / ((a + 1f) - (a - 1f) * cosw + 2f * sqrtA * alpha)
+        b0 = a * ((a + 1f) + (a - 1f) * cosw + 2f * sqrtA * alpha) * invA0
+        b1 = -2f * a * ((a - 1f) + (a + 1f) * cosw) * invA0
+        b2 = a * ((a + 1f) + (a - 1f) * cosw - 2f * sqrtA * alpha) * invA0
+        a1 = 2f * ((a - 1f) - (a + 1f) * cosw) * invA0
+        a2 = ((a + 1f) - (a - 1f) * cosw - 2f * sqrtA * alpha) * invA0
     }
 
     fun setHighPass(sr: Float, freq: Float, q: Float) {
@@ -82,68 +119,130 @@ private class KtBiquad {
     }
 }
 
+private class KtChannelState(pitchSize: Int, echoSize: Int, chorusSize: Int) {
+    val rumbleHp = KtBiquad()
+    val deRaspDetect = KtBiquad()
+    val deRaspCut = KtBiquad()
+    val deEssDetect = KtBiquad()
+    val hissLowPass = KtBiquad()
+    val warmthShelf = KtBiquad()
+    val formantLow = KtBiquad()
+    val formantHigh = KtBiquad()
+    val bpHp = KtBiquad()
+    val bpLp = KtBiquad()
+    val whisperHp = KtBiquad()
+    val eq = Array(5) { KtBiquad() }
+
+    var pitchBuf = FloatArray(pitchSize)
+    var pitchWriteIdx = 0
+    var pitchPhase = 0f
+
+    var echoBuf = FloatArray(echoSize)
+    var echoWriteIdx = 0
+
+    var chorusBuf = FloatArray(chorusSize)
+    var chorusWriteIdx = 0
+
+    var robotPhase = 0f
+    var chorusPhase = 0f
+    var tremPhase = 0f
+    var env = 0f
+    var postEnv = 0f
+    var raspEnv = 0f
+    var sibEnv = 0f
+    var gateGain = 1f
+    var deRaspGain = 1f
+    var deEssGain = 1f
+    var compGain = 1f
+    var holdSample = 0f
+    var holdCounter = 0
+    var subSign = 1f
+    var subLp = 0f
+    var prevSample = 0f
+
+    fun resize(pitchSize: Int, echoSize: Int, chorusSize: Int) {
+        pitchBuf = FloatArray(pitchSize)
+        echoBuf = FloatArray(echoSize)
+        chorusBuf = FloatArray(chorusSize)
+        reset()
+    }
+
+    fun reset() {
+        rumbleHp.reset(); deRaspDetect.reset(); deRaspCut.reset()
+        deEssDetect.reset(); hissLowPass.reset(); warmthShelf.reset()
+        formantLow.reset(); formantHigh.reset(); bpHp.reset(); bpLp.reset()
+        whisperHp.reset(); eq.forEach { it.reset() }
+        pitchBuf.fill(0f); echoBuf.fill(0f); chorusBuf.fill(0f)
+        pitchWriteIdx = 0; pitchPhase = 0f
+        echoWriteIdx = 0; chorusWriteIdx = 0
+        robotPhase = 0f; chorusPhase = 0f; tremPhase = 0f
+        env = 0f; postEnv = 0f; raspEnv = 0f; sibEnv = 0f
+        gateGain = 1f; deRaspGain = 1f; deEssGain = 1f; compGain = 1f
+        holdSample = 0f; holdCounter = 0
+        subSign = 1f; subLp = 0f; prevSample = 0f
+    }
+}
+
 /**
- * Pure-Kotlin real-time DSP engine matching native/dsp_engine.cpp v2:
- *  - Silky 3-head Hann-windowed pitch shifter (Pitch + Soft Natural Lift)
- *  - Rumble high-pass + warmth body compensation
- *  - Dynamic De-Rasp filter (فلترة النبحة والخشونة الحلقية ~2.1kHz)
- *  - Dynamic De-Esser / Anti-Hiss (فلتر الشخيخ والصفير ~6.2kHz)
- *  - Anti-fizz low-pass ceiling + subtle broadcast vocal compressor
+ * Pure-Kotlin real-time stereo/multichannel DSP engine with full parity to native/dsp_engine.cpp v2:
+ *  - Per-channel isolated filter/delay/envelope states (zero stereo crosstalk!)
+ *  - Silky 3-head cubic-interpolated 40ms Hann pitch shifter + dry latency alignment
+ *  - C1-continuous soft-knee limiter (zero step cliff crackling!)
+ *  - Sample-rate scaled dynamics for 16kHz (Meet/WebRTC) through 48kHz+
+ *  - Full 5-Band EQ, Chorus, Whisper HP, Sub-Octave LP, De-Rasp, De-Esser & Nyquist-safe Hiss Cut
  */
 class KotlinDspEngine {
     private var sampleRate = 48000
     private var channels = 1
     private var config = VoiceConfig()
     private var filtersDirty = true
+    private var chStates: Array<KtChannelState> = arrayOf(KtChannelState(4560, 26400, 2160))
 
-    private var pitchBuf = FloatArray(5280)
-    private var pitchWriteIdx = 0
-    private var pitchPhase = 0f
-
-    private var echoBuf = FloatArray(26400)
-    private var echoWriteIdx = 0
-
-    // Real biquad polish stages
-    private val rumbleHp = KtBiquad()
-    private val deRaspDetect = KtBiquad()
-    private val deRaspCut = KtBiquad()
-    private val deEssDetect = KtBiquad()
-    private val hissLowPass = KtBiquad()
-    private val warmthShelf = KtBiquad()
-    private val formantLow = KtBiquad()
-    private val formantHigh = KtBiquad()
-    private val bpHp = KtBiquad()
-    private val bpLp = KtBiquad()
-    private val eqLow = KtBiquad()
-    private val eqMid = KtBiquad()
-    private val eqHigh = KtBiquad()
-
-    private var robotPhase = 0f
-    private var tremPhase = 0f
-    private var env = 0f
-    private var raspEnv = 0f
-    private var sibEnv = 0f
-    private var deRaspGain = 1f
-    private var deEssGain = 1f
-    private var compGain = 1f
-    private var gateGain = 1f
-    private var holdSample = 0f
-    private var holdCounter = 0
-    private var subSign = 1f
-    private var prevSample = 0f
+    // Sample-rate scaled time constants
+    private var envAtk = 0.004f; private var envRel = 0.0003f
+    private var gateAtk = 0.005f; private var gateRel = 0.0003f
+    private var raspAtk = 0.005f; private var raspRel = 0.0005f
+    private var deRaspAtk = 0.007f; private var deRaspRel = 0.0003f
+    private var sibAtk = 0.014f; private var sibRel = 0.0007f
+    private var deEssAtk = 0.017f; private var deEssRel = 0.0005f
+    private var compAtk = 0.003f; private var compRel = 0.0002f
+    private var subLpAlpha = 0.03f
     private var rng = 0x51A7F321
+
+    init {
+        updateTimeConstants()
+        updateFilters()
+    }
+
+    private fun timeCoeff(sr: Float, ms: Float): Float {
+        return 1f - exp(-1f / (sr.coerceAtLeast(1f) * ms.coerceAtLeast(0.05f) * 0.001f))
+    }
+
+    private fun updateTimeConstants() {
+        val sr = sampleRate.toFloat()
+        envAtk = timeCoeff(sr, 5f); envRel = timeCoeff(sr, 60f)
+        gateAtk = timeCoeff(sr, 4f); gateRel = timeCoeff(sr, 80f)
+        raspAtk = timeCoeff(sr, 4f); raspRel = timeCoeff(sr, 45f)
+        deRaspAtk = timeCoeff(sr, 3f); deRaspRel = timeCoeff(sr, 60f)
+        sibAtk = timeCoeff(sr, 1.5f); sibRel = timeCoeff(sr, 30f)
+        deEssAtk = timeCoeff(sr, 1.2f); deEssRel = timeCoeff(sr, 45f)
+        compAtk = timeCoeff(sr, 8f); compRel = timeCoeff(sr, 120f)
+        subLpAlpha = (1f - exp(-(2.0 * PI * 220.0 / sr).toFloat())).coerceIn(0.001f, 0.5f)
+    }
 
     fun prepare(sampleRate: Int, channels: Int) {
         val sr = sampleRate.coerceIn(8000, 192000)
-        val ch = channels.coerceIn(1, 2)
-        if (this.sampleRate == sr && this.channels == ch) return
+        val ch = channels.coerceIn(1, 8)
+        if (this.sampleRate == sr && this.channels == ch && chStates.size == ch) return
         this.sampleRate = sr
         this.channels = ch
-        pitchBuf = FloatArray(((sr * 110) / 1000).coerceAtLeast(2048))
-        echoBuf = FloatArray(((sr * 550) / 1000).coerceAtLeast(2048))
-        pitchWriteIdx = 0
-        echoWriteIdx = 0
+        val pSz = ((sr * 95) / 1000).coerceAtLeast(512)
+        val eSz = ((sr * 550) / 1000).coerceAtLeast(2048)
+        val cSz = ((sr * 45) / 1000).coerceAtLeast(512)
+        chStates = Array(ch) { KtChannelState(pSz, eSz, cSz) }
+        updateTimeConstants()
         filtersDirty = true
+        updateFilters()
     }
 
     fun setConfig(cfg: VoiceConfig) {
@@ -158,31 +257,48 @@ class KotlinDspEngine {
         val rasp = config.deRaspAmount.coerceIn(0f, 1f)
         val hiss = config.hissCutAmount.coerceIn(0f, 1f)
 
-        rumbleHp.setHighPass(sr, 85f + lift * 30f, 0.707f)
-        deRaspDetect.setBandPass(sr, 2200f, 1.6f)
-        deRaspCut.setPeaking(sr, 2100f, 1.8f, -rasp * 6.5f)
-        deEssDetect.setBandPass(sr, 6200f, 1.2f)
-        val ceiling = (15500f - hiss * 7800f).coerceIn(5200f, sr * 0.45f)
-        hissLowPass.setLowPass(sr, ceiling, 0.72f)
-        warmthShelf.setPeaking(sr, 260f, 0.85f, lift * 2.2f)
+        val maxCeil = (sr * 0.45f).coerceAtMost(15500f)
+        val minCeil = (sr * 0.30f).coerceAtMost(5200f)
+        val ceiling = (maxCeil - hiss * (maxCeil - minCeil)).coerceIn(2800f, sr * 0.45f)
+        val sibFreq = (sr * 0.32f).coerceAtMost(6200f)
+        val eqFreqs = floatArrayOf(60f, 250f, 1000f, 3500f, 8000f)
+        val eqQs = floatArrayOf(0.8f, 1.0f, 1.0f, 1.0f, 0.8f)
 
-        val fm = (config.formantShift + lift * 0.25f).coerceIn(-1f, 1f)
-        formantLow.setPeaking(sr, 360f, 0.85f, -fm * 7.5f)
-        formantHigh.setPeaking(sr, 2900f, 1f, fm * 6.5f)
+        for (s in chStates) {
+            s.rumbleHp.setHighPass(sr, 85f + lift * 30f, 0.707f)
+            s.deRaspCut.setPeaking(sr, 2100f, 1.6f, -rasp * 3.0f)
+            s.deRaspDetect.setBandPass(sr, 2200f, 1.6f)
+            s.deEssDetect.setBandPass(sr, sibFreq, 1.2f)
+            s.hissLowPass.setLowPass(sr, ceiling, 0.72f)
+            s.warmthShelf.setPeaking(sr, 260f, 0.85f, lift * 1.8f)
 
-        val lo = config.bandpassLowHz.coerceIn(60f, 3000f)
-        val hi = config.bandpassHighHz.coerceIn(lo + 200f, sr * 0.45f)
-        bpHp.setHighPass(sr, lo, 0.85f)
-        bpLp.setLowPass(sr, hi, 0.85f)
+            val fm = (config.formantShift + lift * 0.20f).coerceIn(-1f, 1f)
+            s.formantLow.setPeaking(sr, 360f, 0.85f, -fm * 6.5f)
+            s.formantHigh.setPeaking(sr, (sr * 0.36f).coerceAtMost(2900f), 1.0f, fm * 5.2f)
 
-        val b0 = (config.eqBandsDb.getOrElse(0) { 0f } + config.eqBandsDb.getOrElse(1) { 0f }) * 0.5f
-        val b1 = config.eqBandsDb.getOrElse(2) { 0f }
-        val b2 = (config.eqBandsDb.getOrElse(3) { 0f } + config.eqBandsDb.getOrElse(4) { 0f }) * 0.5f
-        eqLow.setPeaking(sr, 200f, 0.7f, b0)
-        eqMid.setPeaking(sr, 1000f, 0.9f, b1)
-        eqHigh.setPeaking(sr, 4500f, 0.8f, b2)
+            val lo = config.bandpassLowHz.coerceIn(60f, 3000f)
+            val hi = config.bandpassHighHz.coerceIn(lo + 200f, sr * 0.45f)
+            s.bpHp.setHighPass(sr, lo, 0.85f)
+            s.bpLp.setLowPass(sr, hi, 0.85f)
+            s.whisperHp.setHighPass(sr, (sr * 0.32f).coerceAtMost(1150f), 0.7f)
+
+            s.eq[0].setLowShelf(sr, eqFreqs[0], config.eqBandsDb.getOrElse(0) { 0f })
+            for (i in 1..3) {
+                s.eq[i].setPeaking(sr, (sr * 0.38f).coerceAtMost(eqFreqs[i]), eqQs[i], config.eqBandsDb.getOrElse(i) { 0f })
+            }
+            s.eq[4].setHighShelf(sr, (sr * 0.38f).coerceAtMost(eqFreqs[4]), config.eqBandsDb.getOrElse(4) { 0f })
+        }
 
         filtersDirty = false
+    }
+
+    private fun softLimit(x: Float): Float {
+        if (!x.isFinite()) return 0f
+        val thresh = 0.85f
+        val head = 0.15f
+        if (x > thresh) return thresh + head * tanh(((x - thresh) / head).toDouble()).toFloat()
+        if (x < -thresh) return -thresh + head * tanh(((x + thresh) / head).toDouble()).toFloat()
+        return x
     }
 
     private fun readLinear(buf: FloatArray, index: Float): Float {
@@ -196,6 +312,24 @@ class KotlinDspEngine {
         return buf[i0] + frac * (buf[i1] - buf[i0])
     }
 
+    private fun readCubic(buf: FloatArray, index: Float): Float {
+        val size = buf.size
+        if (size <= 4) return readLinear(buf, index)
+        var idx = index
+        while (idx < 0f) idx += size
+        while (idx >= size) idx -= size
+        val i1 = idx.toInt()
+        val t = idx - i1
+        val i0 = if (i1 == 0) size - 1 else i1 - 1
+        val i2 = if (i1 + 1 >= size) i1 + 1 - size else i1 + 1
+        val i3 = if (i1 + 2 >= size) i1 + 2 - size else i1 + 2
+        val y0 = buf[i0]; val y1 = buf[i1]; val y2 = buf[i2]; val y3 = buf[i3]
+        val c1 = 0.5f * (y2 - y0)
+        val c2 = y0 - 2.5f * y1 + 2f * y2 - 0.5f * y3
+        val c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2)
+        return ((c3 * t + c2) * t + c1) * t + y1
+    }
+
     private fun nextNoise(): Float {
         var x = rng
         x = x xor (x shl 13)
@@ -205,283 +339,372 @@ class KotlinDspEngine {
         return ((x and 0xFFFF) / 32768f) - 1f
     }
 
-    private fun processSample(input: Float): Float {
+    private fun processSample(chIdx: Int, rawInput: Float): Pair<Float, Float> {
+        val s = chStates[chIdx]
+        val safeIn = if (rawInput.isFinite()) rawInput else 0f
         val polish = config.vocalPolishEnabled
-        var x = if (input.isFinite()) input else 0f
-        if (polish) x = rumbleHp.process(x)
+        var x = if (polish) s.rumbleHp.process(safeIn) else safeIn
         val sr = sampleRate.toFloat()
 
-        // Envelope
+        // 1. Pre-FX envelope (noise gate)
         val a = abs(x)
-        env += (if (a > env) 0.08f else 0.002f) * (a - env)
+        s.env += (if (a > s.env) envAtk else envRel) * (a - s.env)
 
-        // Noise gate
+        // 2. Per-channel Noise Gate
         if (config.noiseGateDb > -79.5f) {
-            val thresh = 10f.pow(config.noiseGateDb * 0.05f)
-            val target = if (env >= thresh) 1f else 0f
-            gateGain += (if (target > gateGain) 0.05f else 0.003f) * (target - gateGain)
-            x *= gateGain
+            val thresh = 10f.pow(config.noiseGateDb.coerceIn(-80f, 0f) * 0.05f)
+            val target = if (s.env >= thresh) 1f else 0f
+            s.gateGain += (if (target > s.gateGain) gateAtk else gateRel) * (target - s.gateGain)
+            x *= s.gateGain
         }
 
-        // Silky 3-head Hann-windowed pitch shifter (Pitch + Gentle Soft Lift)
+        // 3. Smooth 3-head cubic-interpolated 40ms Hann pitch shifter + latency-aligned dry
+        var alignedDry = safeIn
         val totalSemi = (config.pitchSemitones + config.softLiftAmount.coerceIn(0f, 1f) * 3.5f)
             .coerceIn(-12f, 12f)
         if (abs(totalSemi) > 0.04f) {
-            val grainMs = if (abs(totalSemi) <= 4.5f) 58 else 44
-            val grainLen = ((sampleRate * grainMs) / 1000).coerceIn(768, pitchBuf.size - 64).toFloat()
+            val grainLen = ((sampleRate * 40) / 1000).coerceIn(160, s.pitchBuf.size - 8).toFloat()
             val ratio = 2f.pow(totalSemi / 12f)
             val step = (1f - ratio) / grainLen
 
-            pitchBuf[pitchWriteIdx] = x
-            val ph1 = pitchPhase
+            s.pitchBuf[s.pitchWriteIdx] = x
+            alignedDry = readLinear(s.pitchBuf, s.pitchWriteIdx - grainLen * 0.5f)
+
+            val ph1 = s.pitchPhase
             var ph2 = ph1 + 0.33333334f; if (ph2 >= 1f) ph2 -= 1f
-            var ph3 = ph1 + 0.6666667f;  if (ph3 >= 1f) ph3 -= 1f
+            var ph3 = ph1 + 0.6666667f; if (ph3 >= 1f) ph3 -= 1f
 
             val twoPi = (2.0 * PI).toFloat()
             val w1 = 0.5f * (1f - cos(twoPi * ph1))
             val w2 = 0.5f * (1f - cos(twoPi * ph2))
             val w3 = 0.5f * (1f - cos(twoPi * ph3))
 
-            val y1 = readLinear(pitchBuf, pitchWriteIdx - (ph1 * grainLen + 4f))
-            val y2 = readLinear(pitchBuf, pitchWriteIdx - (ph2 * grainLen + 4f))
-            val y3 = readLinear(pitchBuf, pitchWriteIdx - (ph3 * grainLen + 4f))
+            val y1 = readCubic(s.pitchBuf, s.pitchWriteIdx - (ph1 * grainLen + 4f))
+            val y2 = readCubic(s.pitchBuf, s.pitchWriteIdx - (ph2 * grainLen + 4f))
+            val y3 = readCubic(s.pitchBuf, s.pitchWriteIdx - (ph3 * grainLen + 4f))
             x = (y1 * w1 + y2 * w2 + y3 * w3) * 0.6666667f
 
-            pitchPhase += step
-            if (pitchPhase >= 1f) pitchPhase -= 1f
-            if (pitchPhase < 0f) pitchPhase += 1f
-            if (++pitchWriteIdx >= pitchBuf.size) pitchWriteIdx = 0
+            s.pitchPhase += step
+            if (s.pitchPhase >= 1f) s.pitchPhase -= 1f
+            if (s.pitchPhase < 0f) s.pitchPhase += 1f
+            if (++s.pitchWriteIdx >= s.pitchBuf.size) s.pitchWriteIdx = 0
         }
 
-        // Sub-octave blend
+        val absPost = abs(x)
+        s.postEnv += (if (absPost > s.postEnv) envAtk else envRel) * (absPost - s.postEnv)
+
+        // 4. Sub-octave synth blend (with hysteresis + LP filter)
         if (config.subOctaveEnabled && config.subOctaveMix > 0.01f) {
-            if (prevSample <= 0f && x > 0f) subSign = -subSign
-            prevSample = x
+            if (s.prevSample <= 0f && x > 0.002f) s.subSign = -s.subSign
+            s.prevSample = x
+            val subRaw = s.subSign * s.postEnv * 1.4f
+            s.subLp += subLpAlpha * (subRaw - s.subLp)
             val mix = config.subOctaveMix.coerceIn(0f, 1f)
-            x = x * (1f - mix * 0.4f) + (subSign * env * 1.1f) * mix
+            x = x * (1f - mix * 0.4f) + s.subLp * mix
         }
 
-        // Whisper breath modulation
+        // 5. Whisper breath carrier (high-passed!)
         if (config.whisperEnabled && config.whisperMix > 0.01f) {
             val mix = config.whisperMix.coerceIn(0f, 1f)
-            x = x * (1f - mix) + (nextNoise() * env * 4f) * mix
+            val breath = s.whisperHp.process(nextNoise()) * (s.postEnv * 4.5f)
+            x = x * (1f - mix) + breath * mix
         }
 
-        // Warmth + Formant + 3-band EQ shaping
-        if (config.softLiftAmount > 0.02f) x = warmthShelf.process(x)
+        // 6. Warmth + Formant + Full 5-Band EQ
+        if (config.softLiftAmount > 0.02f) x = s.warmthShelf.process(x)
         if (abs(config.formantShift) > 0.02f || config.softLiftAmount > 0.02f) {
-            x = formantLow.process(x)
-            x = formantHigh.process(x)
+            x = s.formantLow.process(x)
+            x = s.formantHigh.process(x)
         }
-        x = eqLow.process(x)
-        x = eqMid.process(x)
-        x = eqHigh.process(x)
+        for (i in 0..4) {
+            if (abs(config.eqBandsDb.getOrElse(i) { 0f }) > 0.05f) {
+                x = s.eq[i].process(x)
+            }
+        }
 
-        // Ring modulator (Robot / Alien)
+        // 7. Ring modulator (Robot / Alien)
         if (config.robotFreqHz > 5f && config.robotMix > 0.01f) {
-            val mod = sin((2.0 * PI * robotPhase).toFloat())
-            robotPhase += config.robotFreqHz / sr
-            if (robotPhase >= 1f) robotPhase -= 1f
+            val mod = sin((2.0 * PI * s.robotPhase).toFloat())
+            s.robotPhase += config.robotFreqHz / sr
+            if (s.robotPhase >= 1f) s.robotPhase -= 1f
             val mix = config.robotMix.coerceIn(0f, 1f)
             x = x * (1f - mix) + (x * mod * 1.25f) * mix
         }
 
-        // Tremolo
+        // 8. Tremolo
         if (config.tremoloRateHz > 0.2f && config.tremoloDepth > 0.01f) {
-            val lfo = 0.5f * (1f + sin((2.0 * PI * tremPhase).toFloat()))
-            tremPhase += config.tremoloRateHz / sr
-            if (tremPhase >= 1f) tremPhase -= 1f
+            val lfo = 0.5f * (1f + sin((2.0 * PI * s.tremPhase).toFloat()))
+            s.tremPhase += config.tremoloRateHz / sr
+            if (s.tremPhase >= 1f) s.tremPhase -= 1f
             x *= (1f - config.tremoloDepth.coerceIn(0f, 1f) * (1f - lfo))
         }
 
-        // Soft saturation drive
+        // 9. Soft saturation drive
         if (config.drive > 0.01f) {
             val d = 1f + config.drive.coerceIn(0f, 1f) * 8f
             x = tanh((x * d).toDouble()).toFloat() / tanh(d.toDouble()).toFloat()
         }
 
-        // Bitcrush / Lo-Fi
+        // 10. Bitcrush / Lo-Fi
         if (config.bitcrushBits < 15.5f || config.bitcrushDownsample > 1.5f) {
             val ds = config.bitcrushDownsample.toInt().coerceAtLeast(1)
-            if (holdCounter++ >= ds) {
-                holdCounter = 0
+            if (++s.holdCounter >= ds) {
+                s.holdCounter = 0
+                val safeX = if (x.isFinite()) x else 0f
                 val steps = 2f.pow(config.bitcrushBits.coerceIn(3f, 16f) - 1f)
-                holdSample = (x * steps).roundToInt() / steps
+                s.holdSample = (safeX * steps).roundToInt() / steps
             }
-            x = holdSample
+            x = s.holdSample
         }
 
-        // Bandpass (Radio / Phone / Megaphone)
+        // 11. Bandpass (Radio / Phone / Megaphone)
         if (config.bandpassEnabled) {
-            x = bpHp.process(x)
-            x = bpLp.process(x)
+            x = s.bpHp.process(x)
+            x = s.bpLp.process(x)
         }
 
-        // Dynamic De-Rasp (فلترة النبحة والخشونة الحلقية)
+        // Aligned broadband envelope entering De-Rasp & De-Esser
+        val absDyn = abs(x)
+        s.postEnv += (if (absDyn > s.postEnv) envAtk else envRel) * (absDyn - s.postEnv)
+
+        // 12. Phase-aligned Dynamic De-Rasp (فلترة النبحة والخشونة الحلقية)
         val deRaspAmt = config.deRaspAmount.coerceIn(0f, 1f)
         if (deRaspAmt > 0.02f && !config.bandpassEnabled) {
-            val rb = deRaspDetect.process(x)
+            x = s.deRaspCut.process(x)
+            val rb = s.deRaspDetect.process(x)
             val ar = abs(rb)
-            raspEnv += (if (ar > raspEnv) 0.06f else 0.004f) * (ar - raspEnv)
-            val ratio = if (env > 0.008f) raspEnv / env else 0f
-            val target = if (ratio > 0.28f) (1f - (ratio - 0.28f) * deRaspAmt * 1.6f).coerceIn(0.42f, 1f) else 1f
-            deRaspGain += (if (target < deRaspGain) 0.08f else 0.008f) * (target - deRaspGain)
-            x = deRaspCut.process(x) - rb * (1f - deRaspGain) * 0.65f
+            s.raspEnv += (if (ar > s.raspEnv) raspAtk else raspRel) * (ar - s.raspEnv)
+            val ratio = if (s.postEnv > 0.008f) s.raspEnv / s.postEnv else 0f
+            val target = if (ratio > 0.28f) (1f - (ratio - 0.28f) * deRaspAmt * 1.5f).coerceIn(0.45f, 1f) else 1f
+            s.deRaspGain += (if (target < s.deRaspGain) deRaspAtk else deRaspRel) * (target - s.deRaspGain)
+            x -= rb * (1f - s.deRaspGain) * 0.55f
         }
 
-        // Dynamic De-Esser / Anti-Hiss (فلتر الشخيخ والصفير)
+        // 13. Phase-aligned Dynamic De-Esser / Anti-Hiss (فلتر الشخيخ والصفير)
         val deEssAmt = config.deEssAmount.coerceIn(0f, 1f)
         if (deEssAmt > 0.02f && !config.whisperEnabled) {
-            val sb = deEssDetect.process(x)
+            val sb = s.deEssDetect.process(x)
             val asb = abs(sb)
-            sibEnv += (if (asb > sibEnv) 0.14f else 0.008f) * (asb - sibEnv)
-            val ratio = if (env > 0.005f) sibEnv / env else 0f
-            val target = if (ratio > 0.20f) (1f - (ratio - 0.20f) * deEssAmt * 2.1f).coerceIn(0.20f, 1f) else 1f
-            deEssGain += (if (target < deEssGain) 0.18f else 0.015f) * (target - deEssGain)
-            x -= sb * (1f - deEssGain)
+            s.sibEnv += (if (asb > s.sibEnv) sibAtk else sibRel) * (asb - s.sibEnv)
+            val ratio = if (s.postEnv > 0.005f) s.sibEnv / s.postEnv else 0f
+            val target = if (ratio > 0.20f) (1f - (ratio - 0.20f) * deEssAmt * 2.0f).coerceIn(0.22f, 1f) else 1f
+            s.deEssGain += (if (target < s.deEssGain) deEssAtk else deEssRel) * (target - s.deEssGain)
+            x -= sb * (1f - s.deEssGain)
         }
 
-        // Anti-fizz hiss ceiling
+        // 14. Nyquist-scaled Anti-fizz hiss ceiling
         if (config.hissCutAmount > 0.03f && !config.whisperEnabled) {
-            x = hissLowPass.process(x)
+            x = s.hissLowPass.process(x)
         }
 
-        // Echo / Cave
-        if (config.echoDelayMs > 10f && config.echoMix > 0.01f) {
-            val delaySamples = (config.echoDelayMs * sr * 0.001f).coerceIn(16f, (echoBuf.size - 2).toFloat())
-            val delayed = readLinear(echoBuf, echoWriteIdx - delaySamples)
-            echoBuf[echoWriteIdx] = (x + delayed * config.echoFeedback.coerceIn(0f, 0.78f)).coerceIn(-1f, 1f)
+        // 15. Chorus / Alien doubler
+        if (config.chorusDepthMs > 0.2f && config.chorusMix > 0.01f && s.chorusBuf.isNotEmpty()) {
+            val cSize = s.chorusBuf.size
+            s.chorusBuf[s.chorusWriteIdx] = x
+            val lfo = 0.5f * (1f + sin((2.0 * PI * s.chorusPhase).toFloat()))
+            s.chorusPhase += config.chorusRateHz.coerceIn(0.1f, 12f) / sr
+            if (s.chorusPhase >= 1f) s.chorusPhase -= 1f
+            val delaySamples = ((4f + lfo * config.chorusDepthMs.coerceIn(0.5f, 18f)) * sr * 0.001f)
+                .coerceIn(1f, (cSize - 2).toFloat())
+            val wet = readLinear(s.chorusBuf, s.chorusWriteIdx - delaySamples)
+            val mix = config.chorusMix.coerceIn(0f, 1f)
+            x = x * (1f - mix * 0.5f) + wet * mix * 0.7f
+            if (++s.chorusWriteIdx >= cSize) s.chorusWriteIdx = 0
+        }
+
+        // 16. Echo / Cave (with soft-knee feedback limiter!)
+        if (config.echoDelayMs > 10f && config.echoMix > 0.01f && s.echoBuf.isNotEmpty()) {
+            val delaySamples = (config.echoDelayMs * sr * 0.001f).coerceIn(16f, (s.echoBuf.size - 2).toFloat())
+            val delayed = readLinear(s.echoBuf, s.echoWriteIdx - delaySamples)
+            s.echoBuf[s.echoWriteIdx] = softLimit(x + delayed * config.echoFeedback.coerceIn(0f, 0.78f))
             val mix = config.echoMix.coerceIn(0f, 1f)
             x = x * (1f - mix * 0.25f) + delayed * mix
-            if (++echoWriteIdx >= echoBuf.size) echoWriteIdx = 0
+            if (++s.echoWriteIdx >= s.echoBuf.size) s.echoWriteIdx = 0
         }
 
-        // Subtle broadcast vocal compressor
+        // 17. Smooth vocal compressor (8ms atk / 120ms rel)
         if (polish) {
             val peak = abs(x)
-            val targetComp = if (peak > 0.35f) (0.35f + (peak - 0.35f) * 0.42f) / peak else 1f
-            compGain += (if (targetComp < compGain) 0.09f else 0.005f) * (targetComp - compGain)
-            x *= compGain * 1.18f
+            val targetComp = if (peak > 0.35f) (0.35f + (peak - 0.35f) * 0.45f) / peak else 1f
+            s.compGain += (if (targetComp < s.compGain) compAtk else compRel) * (targetComp - s.compGain)
+            x *= s.compGain * 1.08f
         }
 
         val gain = 10f.pow(config.gainDb.coerceIn(-18f, 18f) * 0.05f)
-        x *= gain
-        return if (x > 0.96f || x < -0.96f) tanh((x * 1.04f).toDouble()).toFloat() else x
+        val out = softLimit(x * gain)
+        if (!out.isFinite()) {
+            s.reset()
+            return 0f to 0f
+        }
+        return out.coerceIn(-1f, 1f) to (if (alignedDry.isFinite()) alignedDry else 0f)
     }
 
-    fun processPcm16(data: ShortArray, offsetSamples: Int, sampleCount: Int) {
-        if (sampleCount <= 0) return
-        val end = (offsetSamples + sampleCount).coerceAtMost(data.size)
+    fun processPcm16(data: ShortArray, offsetSamples: Int, sampleCount: Int, channels: Int = this.channels) {
+        if (sampleCount <= 0 || offsetSamples < 0 || channels <= 0) return
+        val end = (offsetSamples.toLong() + sampleCount).coerceAtMost(data.size.toLong()).toInt()
+        if (end <= offsetSamples) return
         if (config.muteMic) {
-            data.fill(0, offsetSamples.coerceAtLeast(0), end)
+            data.fill(0, offsetSamples, end)
             return
         }
         if (!config.enabled) return
+        val useCh = channels.coerceIn(1, 8)
+        if (chStates.size < useCh) prepare(sampleRate, useCh)
         updateFilters()
         val wet = config.wetMix.coerceIn(0f, 1f)
         val dry = 1f - wet
-        for (i in offsetSamples.coerceAtLeast(0) until end) {
-            val input = data[i] / 32768f
-            val out = processSample(input)
-            val mixed = (out * wet + input * dry).coerceIn(-1f, 1f)
-            data[i] = (mixed * 32767f).roundToInt().toShort()
+        val frames = (end - offsetSamples) / channels
+        for (f in 0 until frames) {
+            for (c in 0 until channels) {
+                val idx = offsetSamples + f * channels + c
+                if (c >= useCh) { data[idx] = 0; continue }
+                val input = data[idx] / 32768f
+                val (out, alignedDry) = processSample(c, input)
+                val mixed = (out * wet + alignedDry * dry).coerceIn(-1f, 1f)
+                data[idx] = (if (mixed.isFinite()) (mixed * 32767f).roundToInt() else 0).toShort()
+            }
         }
     }
 
-    fun processPcm16Bytes(data: ByteArray, offsetBytes: Int, sizeBytes: Int) {
-        val start = offsetBytes.coerceAtLeast(0)
-        val end = (start + sizeBytes).coerceAtMost(data.size)
-        if (end - start < 2) return
+    fun processPcm16Bytes(data: ByteArray, offsetBytes: Int, sizeBytes: Int, channels: Int = this.channels) {
+        if (offsetBytes < 0 || sizeBytes < 2 || channels <= 0) return
+        val end = (offsetBytes.toLong() + sizeBytes).coerceAtMost(data.size.toLong()).toInt()
+        if (end - offsetBytes < 2) return
         if (config.muteMic) {
-            data.fill(0, start, end)
+            data.fill(0, offsetBytes, end)
             return
         }
         if (!config.enabled) return
+        val useCh = channels.coerceIn(1, 8)
+        if (chStates.size < useCh) prepare(sampleRate, useCh)
         updateFilters()
         val wet = config.wetMix.coerceIn(0f, 1f)
         val dry = 1f - wet
-        var i = start
-        while (i + 1 < end) {
-            val lo = data[i].toInt() and 0xFF
-            val hi = data[i + 1].toInt() shl 8
-            val input = (hi or lo).toShort() / 32768f
-            val out = processSample(input)
-            val mixed = (out * wet + input * dry).coerceIn(-1f, 1f)
-            val outSample = (mixed * 32767f).roundToInt()
-            data[i] = (outSample and 0xFF).toByte()
-            data[i + 1] = ((outSample shr 8) and 0xFF).toByte()
-            i += 2
+        val frames = ((end - offsetBytes) / 2) / channels
+        for (f in 0 until frames) {
+            for (c in 0 until channels) {
+                val i = offsetBytes + (f * channels + c) * 2
+                if (c >= useCh) { data[i] = 0; data[i + 1] = 0; continue }
+                val lo = data[i].toInt() and 0xFF
+                val hi = data[i + 1].toInt() shl 8
+                val input = (hi or lo).toShort() / 32768f
+                val (out, alignedDry) = processSample(c, input)
+                val mixed = (out * wet + alignedDry * dry).coerceIn(-1f, 1f)
+                val s = if (mixed.isFinite()) (mixed * 32767f).roundToInt() else 0
+                data[i] = (s and 0xFF).toByte()
+                data[i + 1] = ((s shr 8) and 0xFF).toByte()
+            }
         }
     }
 
-    fun processFloat(data: FloatArray, offsetSamples: Int, sampleCount: Int) {
-        val start = offsetSamples.coerceAtLeast(0)
-        val end = (start + sampleCount).coerceAtMost(data.size)
-        if (end <= start) return
+    fun processFloat(data: FloatArray, offsetSamples: Int, sampleCount: Int, channels: Int = this.channels) {
+        if (sampleCount <= 0 || offsetSamples < 0 || channels <= 0) return
+        val end = (offsetSamples.toLong() + sampleCount).coerceAtMost(data.size.toLong()).toInt()
+        if (end <= offsetSamples) return
         if (config.muteMic) {
-            data.fill(0f, start, end)
+            data.fill(0f, offsetSamples, end)
             return
         }
         if (!config.enabled) return
+        val useCh = channels.coerceIn(1, 8)
+        if (chStates.size < useCh) prepare(sampleRate, useCh)
         updateFilters()
         val wet = config.wetMix.coerceIn(0f, 1f)
         val dry = 1f - wet
-        for (i in start until end) {
-            val input = data[i]
-            val out = processSample(input)
-            data[i] = (out * wet + input * dry).coerceIn(-1f, 1f)
+        val frames = (end - offsetSamples) / channels
+        for (f in 0 until frames) {
+            for (c in 0 until channels) {
+                val idx = offsetSamples + f * channels + c
+                if (c >= useCh) { data[idx] = 0f; continue }
+                val input = data[idx]
+                val (out, alignedDry) = processSample(c, input)
+                val mixed = out * wet + alignedDry * dry
+                data[idx] = if (mixed.isFinite()) mixed.coerceIn(-1f, 1f) else 0f
+            }
         }
     }
 
-    fun processByteBuffer(buffer: ByteBuffer, offsetBytes: Int, sizeBytes: Int, encoding: Int) {
-        if (sizeBytes <= 0) return
-        val start = offsetBytes.coerceAtLeast(0)
-        val end = (start + sizeBytes).coerceAtMost(buffer.capacity())
-        if (end <= start) return
+    fun processByteBuffer(
+        buffer: ByteBuffer,
+        offsetBytes: Int,
+        sizeBytes: Int,
+        encoding: Int,
+        channels: Int = this.channels
+    ) {
+        if (buffer.isReadOnly || offsetBytes < 0 || sizeBytes <= 0 || channels <= 0) return
+        val end = (offsetBytes.toLong() + sizeBytes).coerceAtMost(buffer.capacity().toLong()).toInt()
+        if (end <= offsetBytes) return
         if (config.muteMic) {
-            for (i in start until end) buffer.put(i, 0)
+            val fillVal: Byte = if (encoding == AudioFormat.ENCODING_PCM_8BIT) 128.toByte() else 0
+            for (i in offsetBytes until end) buffer.put(i, fillVal)
             return
         }
         if (!config.enabled) return
+        val useCh = channels.coerceIn(1, 8)
+        if (chStates.size < useCh) prepare(sampleRate, useCh)
         updateFilters()
         val wet = config.wetMix.coerceIn(0f, 1f)
         val dry = 1f - wet
+
         when (encoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> {
-                var i = start
-                while (i + 3 < end) {
-                    val bits = (buffer.get(i).toInt() and 0xFF) or
-                        ((buffer.get(i + 1).toInt() and 0xFF) shl 8) or
-                        ((buffer.get(i + 2).toInt() and 0xFF) shl 16) or
-                        ((buffer.get(i + 3).toInt() and 0xFF) shl 24)
-                    val input = Float.fromBits(bits)
-                    val out = (processSample(input) * wet + input * dry).coerceIn(-1f, 1f)
-                    val ob = out.toRawBits()
-                    buffer.put(i, (ob and 0xFF).toByte())
-                    buffer.put(i + 1, ((ob shr 8) and 0xFF).toByte())
-                    buffer.put(i + 2, ((ob shr 16) and 0xFF).toByte())
-                    buffer.put(i + 3, ((ob shr 24) and 0xFF).toByte())
-                    i += 4
+                val frames = ((end - offsetBytes) / 4) / channels
+                for (f in 0 until frames) {
+                    for (c in 0 until channels) {
+                        val i = offsetBytes + (f * channels + c) * 4
+                        if (c >= useCh) {
+                            buffer.put(i, 0); buffer.put(i + 1, 0); buffer.put(i + 2, 0); buffer.put(i + 3, 0)
+                            continue
+                        }
+                        val bits = (buffer.get(i).toInt() and 0xFF) or
+                            ((buffer.get(i + 1).toInt() and 0xFF) shl 8) or
+                            ((buffer.get(i + 2).toInt() and 0xFF) shl 16) or
+                            ((buffer.get(i + 3).toInt() and 0xFF) shl 24)
+                        val (out, alignedDry) = processSample(c, Float.fromBits(bits))
+                        val mixed = out * wet + alignedDry * dry
+                        val ob = (if (mixed.isFinite()) mixed.coerceIn(-1f, 1f) else 0f).toRawBits()
+                        buffer.put(i, (ob and 0xFF).toByte())
+                        buffer.put(i + 1, ((ob shr 8) and 0xFF).toByte())
+                        buffer.put(i + 2, ((ob shr 16) and 0xFF).toByte())
+                        buffer.put(i + 3, ((ob shr 24) and 0xFF).toByte())
+                    }
                 }
             }
             AudioFormat.ENCODING_PCM_8BIT -> {
-                for (i in start until end) {
-                    val input = ((buffer.get(i).toInt() and 0xFF) - 128) / 128f
-                    val out = (processSample(input) * wet + input * dry).coerceIn(-1f, 1f)
-                    buffer.put(i, (out * 127f + 128f).roundToInt().coerceIn(0, 255).toByte())
+                val frames = (end - offsetBytes) / channels
+                for (f in 0 until frames) {
+                    for (c in 0 until channels) {
+                        val i = offsetBytes + f * channels + c
+                        if (c >= useCh) { buffer.put(i, 128.toByte()); continue }
+                        val input = ((buffer.get(i).toInt() and 0xFF) - 128) / 128f
+                        val (out, alignedDry) = processSample(c, input)
+                        val mixed = (out * wet + alignedDry * dry).coerceIn(-1f, 1f)
+                        val v = if (mixed.isFinite()) (mixed * 127f + 128f).roundToInt().coerceIn(0, 255) else 128
+                        buffer.put(i, v.toByte())
+                    }
+                }
+            }
+            AudioFormat.ENCODING_PCM_16BIT -> {
+                val frames = ((end - offsetBytes) / 2) / channels
+                for (f in 0 until frames) {
+                    for (c in 0 until channels) {
+                        val i = offsetBytes + (f * channels + c) * 2
+                        if (c >= useCh) { buffer.put(i, 0); buffer.put(i + 1, 0); continue }
+                        val lo = buffer.get(i).toInt() and 0xFF
+                        val hi = buffer.get(i + 1).toInt() shl 8
+                        val input = (hi or lo).toShort() / 32768f
+                        val (out, alignedDry) = processSample(c, input)
+                        val mixed = (out * wet + alignedDry * dry).coerceIn(-1f, 1f)
+                        val s = if (mixed.isFinite()) (mixed * 32767f).roundToInt() else 0
+                        buffer.put(i, (s and 0xFF).toByte())
+                        buffer.put(i + 1, ((s shr 8) and 0xFF).toByte())
+                    }
                 }
             }
             else -> {
-                var i = start
-                while (i + 1 < end) {
-                    val lo = buffer.get(i).toInt() and 0xFF
-                    val hi = buffer.get(i + 1).toInt() shl 8
-                    val input = (hi or lo).toShort() / 32768f
-                    val out = (processSample(input) * wet + input * dry).coerceIn(-1f, 1f)
-                    val s = (out * 32767f).roundToInt()
-                    buffer.put(i, (s and 0xFF).toByte())
-                    buffer.put(i + 1, ((s shr 8) and 0xFF).toByte())
-                    i += 2
+                // Unsupported format (24-bit/32-bit packed etc.): fail-closed zero-leak!
+                if (config.zeroLeak) {
+                    for (i in offsetBytes until end) buffer.put(i, 0)
                 }
             }
         }

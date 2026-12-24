@@ -6,14 +6,6 @@ import android.util.Base64
 import android.util.Log
 import me.express016.audioeffectbroadcasterxposed.ACTION_VOICE_CONFIG_UPDATED
 import me.express016.audioeffectbroadcasterxposed.APP_CACHE_LIVE_CONFIG
-import me.express016.audioeffectbroadcasterxposed.EXTRA_ALL_APPS_MIC
-import me.express016.audioeffectbroadcasterxposed.EXTRA_BLOCK_MEDIA_RECORDER
-import me.express016.audioeffectbroadcasterxposed.EXTRA_CONFIG_BYTES
-import me.express016.audioeffectbroadcasterxposed.EXTRA_MUTE_MIC
-import me.express016.audioeffectbroadcasterxposed.EXTRA_SEQUENCE
-import me.express016.audioeffectbroadcasterxposed.EXTRA_TARGET_PACKAGES
-import me.express016.audioeffectbroadcasterxposed.EXTRA_VOICE_ENABLED
-import me.express016.audioeffectbroadcasterxposed.EXTRA_ZERO_LEAK
 import me.express016.audioeffectbroadcasterxposed.TAG
 import me.express016.audioeffectbroadcasterxposed.ZYGISK_CONFIG_BIN
 import me.express016.audioeffectbroadcasterxposed.ZYGISK_DATA_DIR
@@ -22,6 +14,7 @@ import me.express016.audioeffectbroadcasterxposed.ZYGISK_TARGETS_TXT
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 data class ZygiskStatus(
     val hasRoot: Boolean = false,
@@ -31,41 +24,34 @@ data class ZygiskStatus(
 )
 
 /**
- * Synchronizes VoiceConfig across all layers:
- * 1. Local app cacheDir/vf_live.bin (for in-app preview / consistency).
- * 2. Broadcast ACTION_VOICE_CONFIG_UPDATED (instant live update to LSPosed hooks + target cacheDir/vf_live.bin).
- * 3. Root filesystem /data/adb/voiceforge/{config.bin,targets.txt} (read by Zygisk Companion at app launch).
+ * Synchronizes VoiceConfig safely across all layers:
+ * 1. Atomic local cacheDir/vf_live.bin write.
+ * 2. Payload-less ACTION_VOICE_CONFIG_UPDATED invalidation ping (no sensitive data leaked or spoofable!).
+ * 3. Synchronized root atomic write to /data/adb/voiceforge/{config.bin,targets.txt} (0700 / 0600 perms).
  */
 object ZygiskSyncManager {
+    private val pkgRegex = Regex("^[a-zA-Z0-9._]{1,255}$")
+    private val rootSyncLock = Any()
 
-    fun broadcastLiveUpdate(
-        context: Context,
-        config: VoiceConfig,
-        targets: Set<String>,
-        allAppsMic: Boolean
-    ) {
+    fun broadcastLiveUpdate(context: Context, config: VoiceConfig) {
         val packet = config.toPacketBytes()
         try {
-            val f = File(context.cacheDir, APP_CACHE_LIVE_CONFIG)
-            f.writeBytes(packet)
+            val dest = File(context.cacheDir, APP_CACHE_LIVE_CONFIG)
+            val tmp = File(context.cacheDir, "$APP_CACHE_LIVE_CONFIG.tmp")
+            tmp.writeBytes(packet)
+            if (!tmp.renameTo(dest)) {
+                dest.writeBytes(packet)
+                tmp.delete()
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "Failed writing local cache config: ${t.message}")
         }
 
-        val intent = Intent(ACTION_VOICE_CONFIG_UPDATED).apply {
-            putExtra(EXTRA_CONFIG_BYTES, packet)
-            putExtra(EXTRA_VOICE_ENABLED, config.enabled)
-            putExtra(EXTRA_ZERO_LEAK, config.zeroLeak)
-            putExtra(EXTRA_MUTE_MIC, config.muteMic)
-            putExtra(EXTRA_BLOCK_MEDIA_RECORDER, config.blockMediaRecorder)
-            putExtra(EXTRA_ALL_APPS_MIC, allAppsMic)
-            putStringArrayListExtra(EXTRA_TARGET_PACKAGES, ArrayList(targets))
-            putExtra(EXTRA_SEQUENCE, config.sequence)
-        }
+        // Security: payload-less invalidation ping — target hooks reload from LSPosed XSharedPreferences!
         try {
-            context.sendBroadcast(intent)
+            context.sendBroadcast(Intent(ACTION_VOICE_CONFIG_UPDATED))
         } catch (t: Throwable) {
-            Log.w(TAG, "Broadcast live update failed: ${t.message}")
+            Log.w(TAG, "Broadcast invalidation ping failed: ${t.message}")
         }
     }
 
@@ -73,25 +59,25 @@ object ZygiskSyncManager {
         config: VoiceConfig,
         targets: Set<String>,
         allAppsMic: Boolean
-    ): Boolean {
+    ): Boolean = synchronized(rootSyncLock) {
         val b64 = Base64.encodeToString(config.toPacketBytes(), Base64.NO_WRAP)
         val targetsContent = buildString {
-            if (allAppsMic) {
-                appendLine("*")
-            }
-            targets.sorted().forEach { appendLine(it) }
+            if (allAppsMic) appendLine("*")
+            targets.filter { pkgRegex.matches(it) }.sorted().forEach { appendLine(it) }
         }
-        val targetsB64 = Base64.encodeToString(targetsContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val targetsB64 = Base64.encodeToString(
+            targetsContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP
+        )
 
-        // Atomic write via temp files so Zygisk Companion never sees a partial packet
         val cmd = buildString {
-            append("mkdir -p $ZYGISK_DATA_DIR && ")
-            append("echo '$b64' | base64 -d > ${ZYGISK_CONFIG_BIN}.tmp && ")
-            append("chmod 644 ${ZYGISK_CONFIG_BIN}.tmp && ")
-            append("mv -f ${ZYGISK_CONFIG_BIN}.tmp $ZYGISK_CONFIG_BIN && ")
-            append("echo '$targetsB64' | base64 -d > ${ZYGISK_TARGETS_TXT}.tmp && ")
-            append("chmod 644 ${ZYGISK_TARGETS_TXT}.tmp && ")
-            append("mv -f ${ZYGISK_TARGETS_TXT}.tmp $ZYGISK_TARGETS_TXT")
+            append("mkdir -p '$ZYGISK_DATA_DIR' && chmod 700 '$ZYGISK_DATA_DIR' && ")
+            append("echo '$b64' | base64 -d > '${ZYGISK_CONFIG_BIN}.tmp' && ")
+            append("chmod 600 '${ZYGISK_CONFIG_BIN}.tmp' && ")
+            append("mv -f '${ZYGISK_CONFIG_BIN}.tmp' '$ZYGISK_CONFIG_BIN' && ")
+            append("echo '$targetsB64' | base64 -d > '${ZYGISK_TARGETS_TXT}.tmp' && ")
+            append("chmod 600 '${ZYGISK_TARGETS_TXT}.tmp' && ")
+            append("mv -f '${ZYGISK_TARGETS_TXT}.tmp' '$ZYGISK_TARGETS_TXT'")
+            append(" || (rm -f '${ZYGISK_CONFIG_BIN}.tmp' '${ZYGISK_TARGETS_TXT}.tmp'; exit 1)")
         }
 
         return runSu(cmd) != null
@@ -103,8 +89,8 @@ object ZygiskSyncManager {
         if (!hasRoot) {
             return ZygiskStatus(hasRoot = false, moduleInstalled = false, moduleVersion = "يتطلب Root")
         }
-        val prop = runSu("cat $ZYGISK_MODULE_PROP 2>/dev/null || echo MISSING") ?: "MISSING"
-        if (prop.contains("MISSING") || prop.isBlank()) {
+        val prop = runSu("test -f '$ZYGISK_MODULE_PROP' && cat '$ZYGISK_MODULE_PROP'") ?: ""
+        if (prop.isBlank()) {
             return ZygiskStatus(hasRoot = true, moduleInstalled = false, moduleVersion = "غير مثبت")
         }
         val versionLine = prop.lineSequence().firstOrNull { it.startsWith("version=") }
@@ -113,7 +99,7 @@ object ZygiskSyncManager {
             hasRoot = true,
             moduleInstalled = true,
             moduleVersion = version,
-            lastSyncOk = true
+            lastSyncOk = false
         )
     }
 
@@ -122,13 +108,25 @@ object ZygiskSyncManager {
             val proc = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
+            // Drain stream concurrently before waitFor() to prevent pipe buffer deadlock!
+            val buf = StringBuilder()
+            val reader = thread(isDaemon = true) {
+                try {
+                    proc.inputStream.bufferedReader().use { buf.append(it.readText()) }
+                } catch (_: Throwable) {
+                }
+            }
             val finished = proc.waitFor(4, TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
                 return null
             }
-            val output = proc.inputStream.bufferedReader().use { it.readText() }
-            if (proc.exitValue() == 0) output else null
+            reader.join(500)
+            val output = buf.toString()
+            if (proc.exitValue() == 0) output else {
+                Log.w(TAG, "su exit=${proc.exitValue()}: ${output.take(200)}")
+                null
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "su failed: ${t.message}")
             null

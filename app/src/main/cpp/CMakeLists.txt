@@ -15,8 +15,16 @@ target_include_directories(voiceforge_dsp PRIVATE
     ${NATIVE_SHARED_DIR}
 )
 
+target_compile_options(voiceforge_dsp PRIVATE
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
+)
+
+# Mandatory 16 KB ELF page alignment + full RELRO for Android 15/16+ (API 35/36)
 target_link_options(voiceforge_dsp PRIVATE
+    -Wl,--exclude-libs,ALL
     -Wl,-z,max-page-size=16384
+    -Wl,-z,relro,-z,now
 )
 
 target_link_libraries(voiceforge_dsp

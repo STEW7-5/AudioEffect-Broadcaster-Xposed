@@ -15,10 +15,11 @@ import me.express016.audioeffectbroadcasterxposed.hooks.hookExoPlayerImpl
 import me.express016.audioeffectbroadcasterxposed.model.ExecutionMode
 
 class Hook @Keep constructor() : IXposedHookLoadPackage {
-    val prefs: XSharedPreferences by lazy {
-        XSharedPreferences(BuildConfig.APPLICATION_ID, PREFS).apply {
-            makeWorldReadable()
-            reload()
+    private val prefs: XSharedPreferences? by lazy {
+        try {
+            XSharedPreferences(BuildConfig.APPLICATION_ID, PREFS)
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -36,12 +37,12 @@ class Hook @Keep constructor() : IXposedHookLoadPackage {
             }
 
             else -> {
-                // Skip system_server or android core framework for mic DSP hooking
                 if (lpparam.packageName == "android") return
 
+                val p = prefs
                 val forceAudioTrackPackages = try {
-                    prefs.reload()
-                    prefs.getStringSet(
+                    p?.reload()
+                    p?.getStringSet(
                         PREFS_FORCED_AUDIOTRACK_PACKAGES,
                         DEFAULT_FORCE_AUDIOTRACK_PACKAGES
                     ) ?: DEFAULT_FORCE_AUDIOTRACK_PACKAGES
@@ -50,14 +51,15 @@ class Hook @Keep constructor() : IXposedHookLoadPackage {
                 }
 
                 val delay = try {
-                    prefs.getLong(PREFS_DELAYS, 0L)
+                    p?.getLong(PREFS_DELAYS, 0L) ?: 0L
                 } catch (_: Throwable) {
                     0L
                 }
 
                 val executionMode = try {
                     ExecutionMode.entries.getOrElse(
-                        prefs.getInt(PREFS_EXECUTION_MODE, ExecutionMode.POST_HOOK.ordinal)
+                        p?.getInt(PREFS_EXECUTION_MODE, ExecutionMode.POST_HOOK.ordinal)
+                            ?: ExecutionMode.POST_HOOK.ordinal
                     ) { ExecutionMode.POST_HOOK }
                 } catch (_: Throwable) {
                     ExecutionMode.POST_HOOK
@@ -73,8 +75,12 @@ class Hook @Keep constructor() : IXposedHookLoadPackage {
                     }
                 }
 
-                // 2. VoiceForge Java microphone DSP & zero-leak hooks (AudioRecord + MediaRecorder)
-                HookConfigClient.currentPackageName = lpparam.packageName
+                // 2. Only set host package name from first application in process (prevents WebView/plugin overwrite!)
+                if (HookConfigClient.currentPackageName.isEmpty() || lpparam.isFirstApplication) {
+                    HookConfigClient.currentPackageName = lpparam.packageName
+                }
+
+                // 3. Attach AudioRecord / MediaRecorder hooks ONCE per process
                 hookAudioRecord(lpparam)
 
                 Log.d(TAG, "VoiceForge Java hooks attached to ${lpparam.packageName}")

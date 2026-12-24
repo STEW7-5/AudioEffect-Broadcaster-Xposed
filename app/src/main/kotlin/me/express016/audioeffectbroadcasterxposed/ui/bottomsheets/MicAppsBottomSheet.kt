@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -40,6 +42,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -55,6 +59,7 @@ import me.express016.audioeffectbroadcasterxposed.ui.theme.VfSurfaceHigh
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextMuted
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextPrimary
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextSecondary
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfVoid
 
 @Composable
 fun MicAppsSheetContent(viewModel: HomeViewModel) {
@@ -95,13 +100,10 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
         isLoading = false
     }
 
-    val filteredList = remember(searchQuery, installedApps, selectedApps) {
-        val sorted = installedApps.sortedWith(
-            compareByDescending<AppUiModel> { selectedApps.contains(it.packageName) }
-                .thenBy { it.label.lowercase() }
-        )
-        if (searchQuery.isBlank()) sorted
-        else sorted.filter {
+    // Snapshot initial selection once so rows do not jump when user taps checkboxes
+    val filteredList = remember(searchQuery, installedApps) {
+        if (searchQuery.isBlank()) installedApps
+        else installedApps.filter {
             it.label.contains(searchQuery, ignoreCase = true) ||
                 it.packageName.contains(searchQuery, ignoreCase = true)
         }
@@ -110,8 +112,10 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .imePadding()
+            .navigationBarsPadding()
             .padding(horizontal = 16.dp)
-            .padding(bottom = 24.dp),
+            .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
@@ -158,7 +162,7 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
                     checked = allAppsMic,
                     onCheckedChange = { viewModel.toggleAllAppsMic() },
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = VfTextPrimary,
+                        checkedThumbColor = VfVoid,
                         checkedTrackColor = VfEmerald
                     )
                 )
@@ -249,13 +253,18 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
                                     color = VfTextPrimary,
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 14.sp,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = app.packageName,
                                     color = VfTextMuted,
                                     fontSize = 11.sp,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        textDirection = TextDirection.Ltr
+                                    )
                                 )
                             }
                             Checkbox(
