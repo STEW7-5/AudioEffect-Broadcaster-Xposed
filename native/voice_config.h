@@ -6,7 +6,7 @@
 namespace voiceforge {
 
 constexpr uint32_t kConfigMagic = 0x56464347u; // "VFCG"
-constexpr uint32_t kConfigVersion = 1u;
+constexpr uint32_t kConfigVersion = 2u;
 
 // Bit flags in VoiceConfigPacket::flags
 constexpr uint32_t kFlagEnabled       = 1u << 0;
@@ -15,68 +15,81 @@ constexpr uint32_t kFlagMuteMic       = 1u << 2; // Hard mute mic
 constexpr uint32_t kFlagBandpass      = 1u << 3; // Telephone/Radio/Megaphone bandpass
 constexpr uint32_t kFlagWhisper       = 1u << 4; // Whisper breath modulator
 constexpr uint32_t kFlagSubOctave     = 1u << 5; // Sub-octave synth blend (Demon/Monster)
+constexpr uint32_t kFlagVocalPolish   = 1u << 6; // High-pass + compressor + anti-fizz ceiling
 
 enum class PresetId : uint32_t {
-    NORMAL    = 0,
-    DEEP      = 1,
-    FEMALE    = 2,
-    CHIPMUNK  = 3,
-    ROBOT     = 4,
-    DEMON     = 5,
-    RADIO     = 6,
-    TELEPHONE = 7,
-    MEGAPHONE = 8,
-    CAVE      = 9,
-    ALIEN     = 10,
-    WHISPER   = 11,
-    EIGHT_BIT = 12,
-    HELIUM    = 13,
-    CUSTOM    = 14
+    NORMAL         = 0,
+    SOFT_LIFT      = 1,  // Gentle natural lift + anti-rasp + anti-hiss
+    BRIGHT_CLEAN   = 2,  // Crisp elevated voice, polished
+    FEMALE         = 3,  // Natural soft female voice
+    BROADCAST      = 4,  // Warm podcast / radio host
+    DEEP           = 5,
+    YOUTHFUL       = 6,  // Slightly higher youthful tone
+    CHIPMUNK       = 7,
+    HELIUM         = 8,
+    ROBOT          = 9,
+    DEMON          = 10,
+    ALIEN          = 11,
+    WHISPER        = 12,
+    RADIO          = 13,
+    TELEPHONE      = 14,
+    MEGAPHONE      = 15,
+    CAVE           = 16,
+    EIGHT_BIT      = 17,
+    CUSTOM         = 18
 };
 
 #pragma pack(push, 1)
 struct VoiceConfigPacket {
-    uint32_t magic;            // kConfigMagic
-    uint32_t version;          // kConfigVersion
-    uint32_t flags;            // kFlag*
-    uint32_t presetId;         // PresetId
-    uint32_t sequence;         // Incremented on each save
+    uint32_t magic;            // kConfigMagic (4)
+    uint32_t version;          // kConfigVersion (8)
+    uint32_t flags;            // kFlag* (12)
+    uint32_t presetId;         // PresetId (16)
+    uint32_t sequence;         // Incremented on each save (20)
 
-    float pitchSemitones;      // -12.0 .. +12.0
-    float formantShift;        // -1.0 .. +1.0 (spectral tilt / formant color)
-    float eqBandsDb[5];        // 60Hz, 250Hz, 1kHz, 3.5kHz, 8kHz (-12..+12 dB)
+    float pitchSemitones;      // -12.0 .. +12.0 (24)
+    float formantShift;        // -1.0 .. +1.0 (28)
+    float eqBandsDb[5];        // 60Hz, 250Hz, 1kHz, 3.5kHz, 8kHz (48)
 
-    float robotFreqHz;         // 0 = off, 20..400 Hz ring mod
-    float robotMix;            // 0.0 .. 1.0
+    float robotFreqHz;         // 0 = off, 20..400 Hz (52)
+    float robotMix;            // 0.0 .. 1.0 (56)
 
-    float echoDelayMs;         // 0 = off, 20..450 ms
-    float echoFeedback;        // 0.0 .. 0.78
-    float echoMix;             // 0.0 .. 1.0
+    float echoDelayMs;         // 0 = off, 20..450 ms (60)
+    float echoFeedback;        // 0.0 .. 0.78 (64)
+    float echoMix;             // 0.0 .. 1.0 (68)
 
-    float chorusDepthMs;       // 0 = off, 1..15 ms
-    float chorusRateHz;        // 0.1 .. 8.0 Hz
-    float chorusMix;           // 0.0 .. 1.0
+    float chorusDepthMs;       // 0 = off, 1..15 ms (72)
+    float chorusRateHz;        // 0.1 .. 8.0 Hz (76)
+    float chorusMix;           // 0.0 .. 1.0 (80)
 
-    float tremoloRateHz;       // 0 = off, 1..30 Hz
-    float tremoloDepth;        // 0.0 .. 1.0
+    float tremoloRateHz;       // 0 = off, 1..30 Hz (84)
+    float tremoloDepth;        // 0.0 .. 1.0 (88)
 
-    float drive;               // 0.0 .. 1.0 (soft saturation / distortion)
-    float bitcrushBits;        // 16 = off, 3..16 bits
-    float bitcrushDownsample;  // 1 = off, 1..16 factor
+    float drive;               // 0.0 .. 1.0 (92)
+    float bitcrushBits;        // 16 = off, 3..16 bits (96)
+    float bitcrushDownsample;  // 1 = off, 1..16 factor (100)
 
-    float bandpassLowHz;       // 80..2000 Hz
-    float bandpassHighHz;      // 1000..12000 Hz
+    float bandpassLowHz;       // 80..2000 Hz (104)
+    float bandpassHighHz;      // 1000..12000 Hz (108)
 
-    float whisperMix;          // 0.0 .. 1.0
-    float subOctaveMix;        // 0.0 .. 1.0
+    float whisperMix;          // 0.0 .. 1.0 (112)
+    float subOctaveMix;        // 0.0 .. 1.0 (116)
 
-    float noiseGateDb;         // -80..0 dB (-80 = off)
-    float gainDb;              // -12..+18 dB
-    float wetMix;              // 0.0 .. 1.0 (usually 1.0 for zero-leak voice change)
+    float noiseGateDb;         // -80..0 dB (120)
+    float gainDb;              // -12..+18 dB (124)
+    float wetMix;              // 0.0 .. 1.0 (128)
 
-    uint32_t checksum;         // FNV-1a over all preceding bytes
+    // Dedicated Natural Lift & Anti-Rasp / Anti-Hiss Polish System
+    float softLiftAmount;      // 0.0 .. 1.0 (adds smooth +0..+3.5st lift + clarity) (132)
+    float deRaspAmount;        // 0.0 .. 1.0 (tames throat rasp / nasal harshness 1.6-2.9kHz) (136)
+    float deEssAmount;         // 0.0 .. 1.0 (dynamic sibilance & hiss ducking 4.8-9kHz) (140)
+    float hissCutAmount;       // 0.0 .. 1.0 (smooth high-frequency fizz/air ceiling) (144)
+
+    uint32_t checksum;         // FNV-1a over all preceding bytes (148)
 };
 #pragma pack(pop)
+
+static_assert(sizeof(VoiceConfigPacket) == 148, "VoiceConfigPacket ABI size mismatch!");
 
 inline uint32_t computeConfigChecksum(const VoiceConfigPacket& pkt) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(&pkt);
@@ -104,7 +117,7 @@ inline VoiceConfigPacket makeDefaultConfig() {
     VoiceConfigPacket p{};
     p.magic = kConfigMagic;
     p.version = kConfigVersion;
-    p.flags = kFlagZeroLeak; // safe fail-closed default
+    p.flags = kFlagZeroLeak | kFlagVocalPolish;
     p.presetId = static_cast<uint32_t>(PresetId::NORMAL);
     p.sequence = 1;
     p.pitchSemitones = 0.0f;
@@ -130,6 +143,10 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.noiseGateDb = -80.0f;
     p.gainDb = 0.0f;
     p.wetMix = 1.0f;
+    p.softLiftAmount = 0.0f;
+    p.deRaspAmount = 0.35f;
+    p.deEssAmount = 0.35f;
+    p.hissCutAmount = 0.25f;
     p.checksum = computeConfigChecksum(p);
     return p;
 }

@@ -75,6 +75,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.express016.audioeffectbroadcasterxposed.BuildConfig
 import me.express016.audioeffectbroadcasterxposed.R
 import me.express016.audioeffectbroadcasterxposed.data.ipc.ZygiskStatus
+import me.express016.audioeffectbroadcasterxposed.model.PresetCategory
 import me.express016.audioeffectbroadcasterxposed.model.SheetType
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
 import me.express016.audioeffectbroadcasterxposed.model.VoicePreset
@@ -113,6 +114,7 @@ fun HomeScreen(
     val previewLevel by viewModel.previewLevel.collectAsStateWithLifecycle()
 
     var showAdvancedFx by remember { mutableStateOf(false) }
+    var selectedCategory by remember { mutableStateOf(PresetCategory.ALL) }
 
     val micPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -216,17 +218,35 @@ fun HomeScreen(
                 )
             }
 
-            // 5. Voice Presets Header + 14 Presets Grid
+            // 5. Voice Presets Categories + 19 Ready-to-Use Studio Presets Grid
             item {
                 SectionHeader(
-                    title = "مكتبة الأصوات (15 نمطاً)",
+                    title = "قوائم الأصوات الجاهزة (19 نمطاً)",
                     trailing = config.preset.nameAr,
                     trailingColor = Color(config.preset.accentHex)
                 )
                 Spacer(modifier = Modifier.height(8.dp))
+                PresetCategoryChips(
+                    selected = selectedCategory,
+                    onSelect = { selectedCategory = it }
+                )
+                Spacer(modifier = Modifier.height(10.dp))
                 VoicePresetsGrid(
+                    category = selectedCategory,
                     selected = config.preset,
                     onSelect = { viewModel.selectPreset(it) }
+                )
+            }
+
+            // 5.5 Dedicated Vocal Polish & Natural Lift System (ترفيع ناعم + فلترة النبحة والشخيخ)
+            item {
+                VocalPolishCard(
+                    config = config,
+                    onTogglePolish = { viewModel.toggleVocalPolish() },
+                    onSoftLiftChange = { v -> viewModel.updateVoiceParam { it.copy(softLiftAmount = v) } },
+                    onDeRaspChange = { v -> viewModel.updateVoiceParam { it.copy(deRaspAmount = v) } },
+                    onDeEssChange = { v -> viewModel.updateVoiceParam { it.copy(deEssAmount = v) } },
+                    onHissCutChange = { v -> viewModel.updateVoiceParam { it.copy(hissCutAmount = v) } }
                 )
             }
 
@@ -723,11 +743,57 @@ private fun SectionHeader(title: String, trailing: String, trailingColor: Color)
 }
 
 @Composable
+private fun PresetCategoryChips(
+    selected: PresetCategory,
+    onSelect: (PresetCategory) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        PresetCategory.entries.forEach { cat ->
+            val isActive = cat == selected
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onSelect(cat) },
+                shape = RoundedCornerShape(12.dp),
+                color = if (isActive) VfCyan.copy(alpha = 0.2f) else VfSurface,
+                border = BorderStroke(
+                    width = if (isActive) 1.2.dp else 1.dp,
+                    color = if (isActive) VfCyan else VfBorder
+                )
+            ) {
+                Box(
+                    modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = cat.titleAr,
+                        color = if (isActive) VfCyan else VfTextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun VoicePresetsGrid(
+    category: PresetCategory,
     selected: VoicePreset,
     onSelect: (VoicePreset) -> Unit
 ) {
-    val rows = remember { VoicePreset.entries.chunked(3) }
+    val filtered = remember(category) {
+        if (category == PresetCategory.ALL) VoicePreset.entries
+        else VoicePreset.entries.filter { it.category == category || it == VoicePreset.CUSTOM }
+    }
+    val rows = remember(filtered) { filtered.chunked(3) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         rows.forEach { rowPresets ->
             Row(
@@ -794,6 +860,98 @@ private fun VoicePresetsGrid(
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun VocalPolishCard(
+    config: VoiceConfig,
+    onTogglePolish: () -> Unit,
+    onSoftLiftChange: (Float) -> Unit,
+    onDeRaspChange: (Float) -> Unit,
+    onDeEssChange: (Float) -> Unit,
+    onHissCutChange: (Float) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VfSurface,
+        border = BorderStroke(1.2.dp, VfEmerald.copy(alpha = if (config.vocalPolishEnabled) 0.55f else 0.18f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(VfEmerald.copy(alpha = 0.08f), Color.Transparent)
+                    )
+                )
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "منظومة الترفيع وتنقية الصوت",
+                        color = VfTextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = "ترفيع ناعم + فلترة النبحة والخشونة + إزالة الشخيخ والصفير",
+                        color = VfTextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = config.vocalPolishEnabled,
+                    onCheckedChange = { onTogglePolish() },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = VfVoid,
+                        checkedTrackColor = VfEmerald
+                    )
+                )
+            }
+
+            HorizontalDivider(color = VfBorder)
+
+            StudioSlider(
+                label = "ترفيع صوت ناعم وطبيعي (Soft Lift)",
+                valueText = "+${formatSigned(config.softLiftAmount * 3.5f).removePrefix("+")} st",
+                value = config.softLiftAmount,
+                range = 0f..1f,
+                accent = VfCyan,
+                onValueChange = onSoftLiftChange
+            )
+            StudioSlider(
+                label = "فلترة النبحة والخشونة (De-Rasp)",
+                valueText = "${(config.deRaspAmount * 100).roundToInt()}%",
+                value = config.deRaspAmount,
+                range = 0f..1f,
+                accent = VfEmerald,
+                onValueChange = onDeRaspChange
+            )
+            StudioSlider(
+                label = "إزالة الشخيخ والصفير (De-Esser)",
+                valueText = "${(config.deEssAmount * 100).roundToInt()}%",
+                value = config.deEssAmount,
+                range = 0f..1f,
+                accent = VfViolet,
+                onValueChange = onDeEssChange
+            )
+            StudioSlider(
+                label = "تنعيم الهسيس الرقمي (Hiss Cut)",
+                valueText = "${(config.hissCutAmount * 100).roundToInt()}%",
+                value = config.hissCutAmount,
+                range = 0f..1f,
+                accent = VfAmber,
+                onValueChange = onHissCutChange
+            )
         }
     }
 }

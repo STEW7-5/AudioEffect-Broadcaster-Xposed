@@ -26,6 +26,7 @@ struct BiquadState {
     void setHighShelf(float sampleRate, float freq, float gainDb);
     void setHighPass(float sampleRate, float freq, float q);
     void setLowPass(float sampleRate, float freq, float q);
+    void setBandPass(float sampleRate, float freq, float q);
 };
 
 class VoiceDspEngine {
@@ -33,22 +34,16 @@ public:
     VoiceDspEngine();
     ~VoiceDspEngine() = default;
 
-    // Configure stream format. Reallocates internal delay lines only if sample rate / channels change.
     void prepare(int sampleRate, int channels);
-
-    // Update DSP parameters (safe to call between blocks).
     void setConfig(const VoiceConfigPacket& config);
     const VoiceConfigPacket& getConfig() const { return config_; }
 
-    // Apply a built-in preset directly to a packet.
     static void applyPreset(VoiceConfigPacket& pkt, PresetId preset);
 
-    // In-place audio processing. All functions are fail-closed when kFlagZeroLeak is active.
     void processFloat32(float* buffer, int frameCount, int channels);
     void processPcm16(int16_t* buffer, int frameCount, int channels);
     void processPcm8(uint8_t* buffer, int frameCount, int channels);
 
-    // Returns true if processing is actively altering or muting audio (enabled or mute flag).
     bool isActive() const {
         return (config_.flags & (kFlagEnabled | kFlagMuteMic)) != 0;
     }
@@ -56,9 +51,17 @@ public:
 private:
     static constexpr int kMaxChannels = 2;
     static constexpr int kEqBands = 5;
-    static constexpr int kPitchGrainSamples = 2048; // ~42ms @ 48kHz
 
     struct ChannelState {
+        // Vocal polish front-end & anti-rasp / anti-hiss stages
+        BiquadState rumbleHp;       // Removes plosives & low mud (~85Hz)
+        BiquadState deRaspDetect;   // Detects harsh throat/nasal rasp (~2.2kHz)
+        BiquadState deRaspCut;      // Gentle static notch to smooth rasp
+        BiquadState deEssDetect;    // Detects sibilance / hiss ("س/ش/خ" ~6.2kHz)
+        BiquadState hissLowPass;    // Anti-fizz ceiling (smooths digital grain)
+        BiquadState warmthShelf;    // Restores body after pitch lift
+
+        // Standard EQ & shaping filters
         BiquadState eq[kEqBands];
         BiquadState formantLow;
         BiquadState formantHigh;
@@ -66,30 +69,31 @@ private:
         BiquadState bpLowPass;
         BiquadState whisperHp;
 
-        // Granular dual-head pitch shifter ring buffer
+        // 3-head Hann-windowed smooth granular pitch shifter
         std::vector<float> pitchBuf;
         int pitchWriteIdx = 0;
         float pitchPhase = 0.0f;
 
-        // Echo delay line
+        // Delay lines
         std::vector<float> echoBuf;
         int echoWriteIdx = 0;
-
-        // Chorus delay line
         std::vector<float> chorusBuf;
         int chorusWriteIdx = 0;
 
-        // Sub-octave tracking
+        // Sub-octave & bitcrush
         float lastSample = 0.0f;
         float subOctaveSign = 1.0f;
         float subOctaveLp = 0.0f;
-
-        // Bitcrush sample-and-hold
         float holdSample = 0.0f;
         int holdCounter = 0;
 
-        // Envelope follower for noise gate & whisper
+        // Envelopes for gate, whisper, de-rasp, de-esser, vocal compressor
         float env = 0.0f;
+        float raspEnv = 0.0f;
+        float sibEnv = 0.0f;
+        float compGain = 1.0f;
+        float deRaspGain = 1.0f;
+        float deEssGain = 1.0f;
 
         // Modulator phases
         float robotPhase = 0.0f;
@@ -111,10 +115,7 @@ private:
     VoiceConfigPacket config_;
     ChannelState chState_[kMaxChannels];
 
-    // Xorshift PRNG for whisper breath noise (fast, allocation-free)
     uint32_t rngState_ = 0x12345678u;
-
-    // Gate gain smoothing
     float gateGain_ = 1.0f;
 };
 

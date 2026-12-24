@@ -123,6 +123,12 @@ class HomeViewModel(
         }
     }
 
+    fun toggleVocalPolish() {
+        updateVoiceConfig {
+            it.copy(vocalPolishEnabled = !it.vocalPolishEnabled, sequence = it.sequence + 1)
+        }
+    }
+
     fun updateVoiceParam(transform: (VoiceConfig) -> VoiceConfig) {
         updateVoiceConfig { cfg ->
             transform(cfg).copy(preset = VoicePreset.CUSTOM, sequence = cfg.sequence + 1)

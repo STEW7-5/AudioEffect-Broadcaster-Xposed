@@ -13,14 +13,15 @@ data class VoiceConfig(
     val bandpassEnabled: Boolean = false,
     val whisperEnabled: Boolean = false,
     val subOctaveEnabled: Boolean = false,
+    val vocalPolishEnabled: Boolean = true,
     val micHookEnabled: Boolean = true,
     val playbackHookEnabled: Boolean = true,
-    val preset: VoicePreset = VoicePreset.NORMAL,
+    val preset: VoicePreset = VoicePreset.SOFT_LIFT,
     val sequence: Int = 1,
 
     val pitchSemitones: Float = 0f,
-    val formantShift: Float = 0f,
-    val eqBandsDb: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
+    val formantShift: Float = 0.20f,
+    val eqBandsDb: List<Float> = listOf(-2f, 1.2f, 0f, 1.5f, -1.5f),
 
     val robotFreqHz: Float = 0f,
     val robotMix: Float = 0f,
@@ -47,8 +48,14 @@ data class VoiceConfig(
     val subOctaveMix: Float = 0f,
 
     val noiseGateDb: Float = -80f,
-    val gainDb: Float = 0f,
+    val gainDb: Float = 1.2f,
     val wetMix: Float = 1f,
+
+    // Dedicated Natural Lift & Anti-Rasp / Anti-Hiss Polish System
+    val softLiftAmount: Float = 0.52f, // 0..1 -> adds silky +0..+3.5st gentle lift
+    val deRaspAmount: Float = 0.78f,   // 0..1 -> removes throat rasp / harshness (~2.1kHz)
+    val deEssAmount: Float = 0.82f,    // 0..1 -> dynamic sibilance & hiss ducking (~6.2kHz)
+    val hissCutAmount: Float = 0.58f,  // 0..1 -> smooth anti-fizz low-pass ceiling
 ) {
     fun flags(): Int {
         var f = 0
@@ -58,11 +65,12 @@ data class VoiceConfig(
         if (bandpassEnabled) f = f or FLAG_BANDPASS
         if (whisperEnabled) f = f or FLAG_WHISPER
         if (subOctaveEnabled) f = f or FLAG_SUB_OCTAVE
+        if (vocalPolishEnabled) f = f or FLAG_VOCAL_POLISH
         return f
     }
 
     /**
-     * Encodes this config into the exact 132-byte little-endian struct defined in native/voice_config.h
+     * Exact 148-byte little-endian binary packet matching native/voice_config.h (v2)
      */
     fun toPacketBytes(): ByteArray {
         val buf = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.LITTLE_ENDIAN)
@@ -106,6 +114,11 @@ data class VoiceConfig(
         buf.putFloat(gainDb)
         buf.putFloat(wetMix)
 
+        buf.putFloat(softLiftAmount)
+        buf.putFloat(deRaspAmount)
+        buf.putFloat(deEssAmount)
+        buf.putFloat(hissCutAmount)
+
         val bytes = buf.array()
         val checksum = computeFnv1a(bytes, PACKET_SIZE - 4)
         buf.putInt(checksum)
@@ -121,6 +134,7 @@ data class VoiceConfig(
         obj.put("bandpassEnabled", bandpassEnabled)
         obj.put("whisperEnabled", whisperEnabled)
         obj.put("subOctaveEnabled", subOctaveEnabled)
+        obj.put("vocalPolishEnabled", vocalPolishEnabled)
         obj.put("micHookEnabled", micHookEnabled)
         obj.put("playbackHookEnabled", playbackHookEnabled)
         obj.put("preset", preset.id)
@@ -150,6 +164,10 @@ data class VoiceConfig(
         obj.put("noiseGateDb", noiseGateDb.toDouble())
         obj.put("gainDb", gainDb.toDouble())
         obj.put("wetMix", wetMix.toDouble())
+        obj.put("softLiftAmount", softLiftAmount.toDouble())
+        obj.put("deRaspAmount", deRaspAmount.toDouble())
+        obj.put("deEssAmount", deEssAmount.toDouble())
+        obj.put("hissCutAmount", hissCutAmount.toDouble())
         return obj.toString()
     }
 
@@ -160,6 +178,7 @@ data class VoiceConfig(
             bandpassEnabled = false,
             whisperEnabled = false,
             subOctaveEnabled = false,
+            vocalPolishEnabled = true,
             pitchSemitones = 0f,
             formantShift = 0f,
             eqBandsDb = listOf(0f, 0f, 0f, 0f, 0f),
@@ -181,28 +200,92 @@ data class VoiceConfig(
             whisperMix = 0f,
             subOctaveMix = 0f,
             gainDb = 0f,
-            wetMix = 1f
+            wetMix = 1f,
+            softLiftAmount = 0f,
+            deRaspAmount = 0.35f,
+            deEssAmount = 0.40f,
+            hissCutAmount = 0.25f
         )
 
         return when (newPreset) {
-            VoicePreset.NORMAL -> base
-            VoicePreset.DEEP -> base.copy(
-                pitchSemitones = -4.2f,
-                formantShift = -0.55f,
-                eqBandsDb = listOf(4f, 3.5f, 0f, 0f, -2f),
+            VoicePreset.NORMAL -> base.copy(
+                deRaspAmount = 0.25f,
+                deEssAmount = 0.30f,
+                hissCutAmount = 0.20f
+            )
+            VoicePreset.SOFT_LIFT -> base.copy(
+                softLiftAmount = 0.52f,
+                formantShift = 0.20f,
+                eqBandsDb = listOf(-2f, 1.2f, 0f, 1.5f, -1.5f),
+                deRaspAmount = 0.78f,
+                deEssAmount = 0.82f,
+                hissCutAmount = 0.58f,
+                gainDb = 1.2f
+            )
+            VoicePreset.BRIGHT_CLEAN -> base.copy(
+                softLiftAmount = 0.85f,
+                formantShift = 0.35f,
+                eqBandsDb = listOf(-3f, 0.8f, 0f, 2f, -1f),
+                deRaspAmount = 0.80f,
+                deEssAmount = 0.85f,
+                hissCutAmount = 0.52f,
                 gainDb = 1.5f
             )
             VoicePreset.FEMALE -> base.copy(
-                pitchSemitones = 4.5f,
-                formantShift = 0.6f,
-                eqBandsDb = listOf(-3.5f, 0f, 0f, 3f, 2.5f),
+                pitchSemitones = 3.8f,
+                softLiftAmount = 0.22f,
+                formantShift = 0.55f,
+                eqBandsDb = listOf(-4f, -0.8f, 0f, 2.2f, -0.5f),
+                deRaspAmount = 0.82f,
+                deEssAmount = 0.88f,
+                hissCutAmount = 0.60f,
+                gainDb = 1.5f
+            )
+            VoicePreset.BROADCAST -> base.copy(
+                pitchSemitones = -1.2f,
+                formantShift = -0.25f,
+                eqBandsDb = listOf(3.5f, 2.5f, -1f, 2f, 1f),
+                deRaspAmount = 0.60f,
+                deEssAmount = 0.72f,
+                hissCutAmount = 0.35f,
+                gainDb = 1.2f
+            )
+            VoicePreset.DEEP -> base.copy(
+                pitchSemitones = -4.2f,
+                formantShift = -0.55f,
+                eqBandsDb = listOf(4f, 3.2f, 0f, 0f, -2f),
+                deRaspAmount = 0.45f,
+                deEssAmount = 0.55f,
+                hissCutAmount = 0.40f,
+                gainDb = 1.5f
+            )
+            VoicePreset.YOUTHFUL -> base.copy(
+                pitchSemitones = 1.5f,
+                softLiftAmount = 0.35f,
+                formantShift = 0.32f,
+                eqBandsDb = listOf(-2.5f, 0f, 0f, 1.8f, 0f),
+                deRaspAmount = 0.72f,
+                deEssAmount = 0.78f,
+                hissCutAmount = 0.50f,
                 gainDb = 1f
             )
             VoicePreset.CHIPMUNK -> base.copy(
-                pitchSemitones = 8.5f,
+                pitchSemitones = 8.2f,
                 formantShift = 0.75f,
-                eqBandsDb = listOf(-4f, 0f, 0f, 3.5f, 0f),
+                eqBandsDb = listOf(-4.5f, 0f, 0f, 2.8f, 0f),
+                deRaspAmount = 0.65f,
+                deEssAmount = 0.75f,
+                hissCutAmount = 0.55f,
                 gainDb = 1.5f
+            )
+            VoicePreset.HELIUM -> base.copy(
+                pitchSemitones = 11f,
+                formantShift = 0.88f,
+                eqBandsDb = listOf(-6f, 0f, 0f, 3.2f, 0f),
+                deRaspAmount = 0.60f,
+                deEssAmount = 0.78f,
+                hissCutAmount = 0.55f,
+                gainDb = 2f
             )
             VoicePreset.ROBOT -> base.copy(
                 pitchSemitones = -1f,
@@ -210,6 +293,9 @@ data class VoiceConfig(
                 robotMix = 0.85f,
                 bitcrushBits = 9f,
                 eqBandsDb = listOf(0f, 0f, 3f, 0f, 0f),
+                deRaspAmount = 0.15f,
+                deEssAmount = 0.20f,
+                hissCutAmount = 0.25f,
                 gainDb = 2f
             )
             VoicePreset.DEMON -> base.copy(
@@ -222,29 +308,52 @@ data class VoiceConfig(
                 echoFeedback = 0.35f,
                 echoMix = 0.32f,
                 eqBandsDb = listOf(5f, 3f, 0f, 0f, 0f),
+                deRaspAmount = 0.25f,
+                deEssAmount = 0.45f,
                 gainDb = 1f
+            )
+            VoicePreset.ALIEN -> base.copy(
+                pitchSemitones = 2f,
+                robotFreqHz = 145f,
+                robotMix = 0.55f,
+                chorusDepthMs = 9f,
+                chorusRateHz = 3.2f,
+                chorusMix = 0.65f,
+                tremoloRateHz = 6.5f,
+                tremoloDepth = 0.35f,
+                deEssAmount = 0.30f,
+                gainDb = 2f
+            )
+            VoicePreset.WHISPER -> base.copy(
+                whisperEnabled = true,
+                whisperMix = 0.88f,
+                eqBandsDb = listOf(-8f, -4f, 0f, 4f, 3.5f),
+                deRaspAmount = 0.35f,
+                deEssAmount = 0.15f,
+                hissCutAmount = 0.20f,
+                gainDb = 3f
             )
             VoicePreset.RADIO -> base.copy(
                 bandpassEnabled = true,
                 bandpassLowHz = 420f,
                 bandpassHighHz = 2800f,
-                drive = 0.42f,
+                drive = 0.40f,
                 bitcrushBits = 11f,
                 eqBandsDb = listOf(0f, 0f, 4f, 0f, 0f),
-                gainDb = 3f
+                gainDb = 2.8f
             )
             VoicePreset.TELEPHONE -> base.copy(
                 bandpassEnabled = true,
                 bandpassLowHz = 320f,
                 bandpassHighHz = 3200f,
-                drive = 0.18f,
+                drive = 0.16f,
                 gainDb = 2.5f
             )
             VoicePreset.MEGAPHONE -> base.copy(
                 bandpassEnabled = true,
                 bandpassLowHz = 550f,
                 bandpassHighHz = 3800f,
-                drive = 0.62f,
+                drive = 0.58f,
                 echoDelayMs = 95f,
                 echoFeedback = 0.22f,
                 echoMix = 0.2f,
@@ -256,36 +365,17 @@ data class VoiceConfig(
                 echoDelayMs = 260f,
                 echoFeedback = 0.58f,
                 echoMix = 0.48f,
-                eqBandsDb = listOf(0f, 2f, 0f, 0f, -2.5f)
-            )
-            VoicePreset.ALIEN -> base.copy(
-                pitchSemitones = 2f,
-                robotFreqHz = 145f,
-                robotMix = 0.55f,
-                chorusDepthMs = 9f,
-                chorusRateHz = 3.2f,
-                chorusMix = 0.65f,
-                tremoloRateHz = 6.5f,
-                tremoloDepth = 0.35f,
-                gainDb = 2f
-            )
-            VoicePreset.WHISPER -> base.copy(
-                whisperEnabled = true,
-                whisperMix = 0.88f,
-                eqBandsDb = listOf(-8f, -4f, 0f, 4f, 5f),
-                gainDb = 3.5f
+                eqBandsDb = listOf(0f, 2f, 0f, 0f, -2.5f),
+                deEssAmount = 0.55f
             )
             VoicePreset.EIGHT_BIT -> base.copy(
                 bitcrushBits = 5.5f,
                 bitcrushDownsample = 4f,
                 drive = 0.2f,
                 eqBandsDb = listOf(0f, 0f, 2.5f, 0f, 0f),
-                gainDb = 2f
-            )
-            VoicePreset.HELIUM -> base.copy(
-                pitchSemitones = 11f,
-                formantShift = 0.9f,
-                eqBandsDb = listOf(-6f, 0f, 0f, 4f, 3.5f),
+                deRaspAmount = 0f,
+                deEssAmount = 0f,
+                hissCutAmount = 0f,
                 gainDb = 2f
             )
             VoicePreset.CUSTOM -> copy(preset = VoicePreset.CUSTOM, sequence = sequence + 1)
@@ -294,8 +384,8 @@ data class VoiceConfig(
 
     companion object {
         const val CONFIG_MAGIC = 0x56464347 // "VFCG"
-        const val CONFIG_VERSION = 1
-        const val PACKET_SIZE = 132
+        const val CONFIG_VERSION = 2
+        const val PACKET_SIZE = 148
 
         const val FLAG_ENABLED = 1 shl 0
         const val FLAG_ZERO_LEAK = 1 shl 1
@@ -303,9 +393,10 @@ data class VoiceConfig(
         const val FLAG_BANDPASS = 1 shl 3
         const val FLAG_WHISPER = 1 shl 4
         const val FLAG_SUB_OCTAVE = 1 shl 5
+        const val FLAG_VOCAL_POLISH = 1 shl 6
 
         fun computeFnv1a(bytes: ByteArray, length: Int): Int {
-            var h = -0x7ee3623b // 2166136261u as signed Int
+            var h = -0x7ee3623b // 2166136261u
             for (i in 0 until length) {
                 h = h xor (bytes[i].toInt() and 0xFF)
                 h *= 0x01000193 // 16777619u
@@ -353,6 +444,10 @@ data class VoiceConfig(
             val gateDb = buf.float
             val gainDb = buf.float
             val wetMix = buf.float
+            val softLift = buf.float
+            val deRasp = buf.float
+            val deEss = buf.float
+            val hissCut = buf.float
 
             return VoiceConfig(
                 enabled = (flags and FLAG_ENABLED) != 0,
@@ -361,6 +456,7 @@ data class VoiceConfig(
                 bandpassEnabled = (flags and FLAG_BANDPASS) != 0,
                 whisperEnabled = (flags and FLAG_WHISPER) != 0,
                 subOctaveEnabled = (flags and FLAG_SUB_OCTAVE) != 0,
+                vocalPolishEnabled = (flags and FLAG_VOCAL_POLISH) != 0,
                 preset = VoicePreset.fromId(presetId),
                 sequence = sequence,
                 pitchSemitones = pitch,
@@ -385,7 +481,11 @@ data class VoiceConfig(
                 subOctaveMix = subOctMix,
                 noiseGateDb = gateDb,
                 gainDb = gainDb,
-                wetMix = wetMix
+                wetMix = wetMix,
+                softLiftAmount = softLift,
+                deRaspAmount = deRasp,
+                deEssAmount = deEss,
+                hissCutAmount = hissCut
             )
         }
 
@@ -405,12 +505,13 @@ data class VoiceConfig(
                     bandpassEnabled = obj.optBoolean("bandpassEnabled", false),
                     whisperEnabled = obj.optBoolean("whisperEnabled", false),
                     subOctaveEnabled = obj.optBoolean("subOctaveEnabled", false),
+                    vocalPolishEnabled = obj.optBoolean("vocalPolishEnabled", true),
                     micHookEnabled = obj.optBoolean("micHookEnabled", true),
                     playbackHookEnabled = obj.optBoolean("playbackHookEnabled", true),
-                    preset = VoicePreset.fromId(obj.optInt("preset", 0)),
+                    preset = VoicePreset.fromId(obj.optInt("preset", VoicePreset.SOFT_LIFT.id)),
                     sequence = obj.optInt("sequence", 1),
                     pitchSemitones = obj.optDouble("pitchSemitones", 0.0).toFloat(),
-                    formantShift = obj.optDouble("formantShift", 0.0).toFloat(),
+                    formantShift = obj.optDouble("formantShift", 0.2).toFloat(),
                     eqBandsDb = eq,
                     robotFreqHz = obj.optDouble("robotFreqHz", 0.0).toFloat(),
                     robotMix = obj.optDouble("robotMix", 0.0).toFloat(),
@@ -430,8 +531,12 @@ data class VoiceConfig(
                     whisperMix = obj.optDouble("whisperMix", 0.0).toFloat(),
                     subOctaveMix = obj.optDouble("subOctaveMix", 0.0).toFloat(),
                     noiseGateDb = obj.optDouble("noiseGateDb", -80.0).toFloat(),
-                    gainDb = obj.optDouble("gainDb", 0.0).toFloat(),
-                    wetMix = obj.optDouble("wetMix", 1.0).toFloat()
+                    gainDb = obj.optDouble("gainDb", 1.2).toFloat(),
+                    wetMix = obj.optDouble("wetMix", 1.0).toFloat(),
+                    softLiftAmount = obj.optDouble("softLiftAmount", 0.52).toFloat(),
+                    deRaspAmount = obj.optDouble("deRaspAmount", 0.78).toFloat(),
+                    deEssAmount = obj.optDouble("deEssAmount", 0.82).toFloat(),
+                    hissCutAmount = obj.optDouble("hissCutAmount", 0.58).toFloat()
                 )
             } catch (_: Throwable) {
                 VoiceConfig()
