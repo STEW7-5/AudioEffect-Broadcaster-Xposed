@@ -75,15 +75,10 @@ class Hook @Keep constructor() : IXposedHookLoadPackage {
                     }
                 }
 
-                // 2. Only set host package name from first application in process (prevents WebView/plugin overwrite!)
-                if (HookConfigClient.currentPackageName.isEmpty() || lpparam.isFirstApplication) {
-                    HookConfigClient.currentPackageName = lpparam.packageName
-                }
-
-                // 3. Attach AudioRecord / MediaRecorder hooks ONCE per process
-                hookAudioRecord(lpparam)
-
-                Log.d(TAG, "VoiceForge Java hooks attached to ${lpparam.packageName}")
+                // Microphone capture (Java AudioRecord JNI + AAudio + OpenSL ES) is now handled
+                // 100% natively by the standalone VoiceForge Zygisk module to guarantee zero
+                // double-processing and zero LSPosed dependency!
+                Log.d(TAG, "AudioEffect broadcaster hooks attached to ${lpparam.packageName}")
             }
         }
     }

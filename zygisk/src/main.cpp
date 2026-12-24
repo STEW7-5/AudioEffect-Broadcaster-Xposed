@@ -8,12 +8,14 @@
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <thread>
 #include <time.h>
@@ -30,6 +32,15 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  "VoiceForgeZygisk", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "VoiceForgeZygisk", __VA_ARGS__)
 
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#endif
+
 using voiceforge::VoiceConfigPacket;
 using voiceforge::VoiceDspEngine;
 using voiceforge::isConfigValid;
@@ -39,6 +50,22 @@ using voiceforge::kFlagZeroLeak;
 using voiceforge::makeDefaultConfig;
 
 namespace {
+
+// -----------------------------------------------------------------------------
+// Shared-Memory Live Config (memfd_create + seqlock, ZERO LSPosed needed!)
+// Root companion updates this 4KB page whenever /data/adb/voiceforge/config.bin
+// changes; target apps read directly from RAM with ZERO syscalls during calls!
+// -----------------------------------------------------------------------------
+struct alignas(64) SharedConfigPage {
+    std::atomic<uint32_t> seq; // even = stable, odd = writer updating
+    uint32_t magic;            // 0x56465348 "VFSH"
+    VoiceConfigPacket packet;
+};
+constexpr uint32_t kSharedMagic = 0x56465348u;
+constexpr size_t kSharedPageSize = 4096u;
+
+constexpr const char* kConfigPathRoot  = "/data/adb/voiceforge/config.bin";
+constexpr const char* kTargetsPathRoot = "/data/adb/voiceforge/targets.txt";
 
 // -----------------------------------------------------------------------------
 // Minimal ABI-compatible AAudio declarations (API 26..36, dynamically loaded)
@@ -57,11 +84,13 @@ constexpr aaudio_format_t AAUDIO_FORMAT_PCM_I24_PACKED = 3;
 constexpr aaudio_format_t AAUDIO_FORMAT_PCM_I32        = 4;
 constexpr aaudio_result_t AAUDIO_ERROR_DISCONNECTED    = -899;
 
+// Android AudioFormat Java constants (for AudioRecord JNI hooks)
+constexpr jint ENCODING_PCM_16BIT = 2;
+constexpr jint ENCODING_PCM_8BIT  = 3;
+constexpr jint ENCODING_PCM_FLOAT = 4;
+
 using AAudioStream_dataCallback = aaudio_data_callback_result_t (*)(
-    AAudioStream* stream,
-    void* userData,
-    void* audioData,
-    int32_t numFrames
+    AAudioStream* stream, void* userData, void* audioData, int32_t numFrames
 );
 
 using Fn_AAudio_read = aaudio_result_t (*)(AAudioStream*, void*, int32_t, int64_t);
@@ -81,12 +110,29 @@ using Fn_loader_android_dlopen_ext = void* (*)(const char*, int, const void*, co
 using Fn_dlopen = void* (*)(const char*, int);
 using Fn_android_dlopen_ext = void* (*)(const char*, int, const void*);
 
-// -----------------------------------------------------------------------------
-// Global Target State (lives inside target process after fork)
-// -----------------------------------------------------------------------------
-constexpr const char* kConfigPathRoot  = "/data/adb/voiceforge/config.bin";
-constexpr const char* kTargetsPathRoot = "/data/adb/voiceforge/targets.txt";
+// Original Java AudioRecord JNI functions (hooked via Zygisk api->hookJniNativeMethods!)
+using Fn_AR_readByte  = jint (*)(JNIEnv*, jobject, jbyteArray, jint, jint, jboolean);
+using Fn_AR_readShort = jint (*)(JNIEnv*, jobject, jshortArray, jint, jint, jboolean);
+using Fn_AR_readFloat = jint (*)(JNIEnv*, jobject, jfloatArray, jint, jint, jboolean);
+using Fn_AR_readBuf   = jint (*)(JNIEnv*, jobject, jobject, jint, jboolean);
+using Fn_AR_release   = void (*)(JNIEnv*, jobject);
 
+Fn_AR_readByte  orig_AR_readByte  = nullptr;
+Fn_AR_readShort orig_AR_readShort = nullptr;
+Fn_AR_readFloat orig_AR_readFloat = nullptr;
+Fn_AR_readBuf   orig_AR_readBuf   = nullptr;
+Fn_AR_release   orig_AR_release   = nullptr;
+
+// Cached AudioRecord getter methodIDs (resolved safely on first use)
+jmethodID g_midGetSampleRate   = nullptr;
+jmethodID g_midGetChannelCount = nullptr;
+jmethodID g_midGetAudioFormat  = nullptr;
+jmethodID g_midIdentityHash    = nullptr;
+jclass    g_systemClass        = nullptr;
+
+// -----------------------------------------------------------------------------
+// Global Target State (lives inside target app process after fork)
+// -----------------------------------------------------------------------------
 struct StreamInfo {
     std::mutex lock;
     VoiceDspEngine dsp;
@@ -98,6 +144,16 @@ struct StreamInfo {
     uint32_t lastSeq = 0;
     uint32_t lastFlags = 0;
     bool closing = false;
+};
+
+struct JavaRecordSession {
+    std::mutex lock;
+    VoiceDspEngine dsp;
+    int sampleRate = 48000;
+    int channels = 1;
+    jint encoding = ENCODING_PCM_16BIT;
+    uint32_t lastSeq = 0;
+    uint32_t lastFlags = 0;
 };
 
 struct CallbackWrapper {
@@ -125,9 +181,10 @@ struct SlRecorderState {
     const SLAndroidSimpleBufferQueueItf_* origVtable = nullptr;
 };
 
-// Double-buffered lock-free config slot for real-time audio threads
+// Local double-buffered fallback + shared read-only memfd mapping
 VoiceConfigPacket g_configSlots[2] = {makeDefaultConfig(), makeDefaultConfig()};
 std::atomic<int> g_activeConfigIdx{0};
+SharedConfigPage* g_sharedCfg = nullptr; // mmap PROT_READ from Zygisk root companion
 
 std::mutex g_stateMutex;
 std::mutex g_hookMutex;
@@ -142,11 +199,11 @@ std::atomic<uint64_t> g_lastCheckMs{0};
 bool g_hooksInstalled = false;
 
 std::unordered_map<AAudioStream*, std::shared_ptr<StreamInfo>> g_streams;
+std::unordered_map<jint, std::shared_ptr<JavaRecordSession>> g_javaRecords;
 std::vector<CallbackWrapper*> g_callbackWrappers;
 std::unordered_map<SLObjectItf, SlRecorderState*> g_slRecorderObjs;
 std::unordered_map<SLAndroidSimpleBufferQueueItf, SlRecorderState*> g_slQueues;
 
-// OpenSL ES original vtable snapshots
 SLObjectItf_ g_origEngineObjVtable{};
 std::atomic<bool> g_engineObjPatched{false};
 SLEngineItf_ g_origEngineVtable{};
@@ -154,7 +211,6 @@ std::atomic<bool> g_enginePatched{false};
 SLObjectItf_ g_origRecorderObjVtable{};
 std::atomic<bool> g_recorderObjPatched{false};
 
-// Atomic original function pointers
 std::atomic<Fn_AAudio_read> orig_AAudio_read{nullptr};
 std::atomic<Fn_AAudio_close> orig_AAudio_close{nullptr};
 std::atomic<Fn_AAudio_getSampleRate> orig_AAudio_getSampleRate{nullptr};
@@ -170,15 +226,33 @@ std::atomic<Fn_android_dlopen_ext> orig_android_dlopen_ext{nullptr};
 std::atomic<Fn_loader_dlopen> loader_dlopen{nullptr};
 std::atomic<Fn_loader_android_dlopen_ext> loader_android_dlopen_ext{nullptr};
 
-inline VoiceConfigPacket readActiveConfig() {
-    int idx = g_activeConfigIdx.load(std::memory_order_acquire);
-    return g_configSlots[idx & 1];
-}
-
 inline void publishActiveConfig(const VoiceConfigPacket& pkt) {
     int nextIdx = 1 - (g_activeConfigIdx.load(std::memory_order_relaxed) & 1);
     g_configSlots[nextIdx] = pkt;
     g_activeConfigIdx.store(nextIdx, std::memory_order_release);
+}
+
+// Lock-free, syscall-free live config read straight from shared memfd RAM page!
+inline VoiceConfigPacket readActiveConfig() {
+    SharedConfigPage* sh = g_sharedCfg;
+    if (sh != nullptr && sh->magic == kSharedMagic) {
+        for (int tries = 0; tries < 4; ++tries) {
+            uint32_t s1 = sh->seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u) continue; // writer active
+            VoiceConfigPacket copy = sh->packet;
+            uint32_t s2 = sh->seq.load(std::memory_order_acquire);
+            if (s1 == s2 && isConfigValid(copy)) {
+                return copy;
+            }
+        }
+    }
+    int idx = g_activeConfigIdx.load(std::memory_order_acquire);
+    return g_configSlots[idx & 1];
+}
+
+template <typename T>
+inline bool isAligned(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & (alignof(T) - 1u)) == 0u;
 }
 
 bool makePageWritable(const void* addr, size_t len, bool restoreReadOnly = false) {
@@ -204,7 +278,6 @@ void resolveLoaderSymbolsOnce() {
     });
 }
 
-// Safe one-time symbol resolver (NEVER called while holding g_stateMutex or on RT audio path!)
 void resolveAAudioSymbols() {
     if (orig_AAudio_read.load(std::memory_order_acquire) &&
         orig_AAudio_close.load(std::memory_order_acquire) &&
@@ -221,10 +294,8 @@ void resolveAAudioSymbols() {
         return p ? p : dlsym(RTLD_DEFAULT, name);
     };
 
-    // Prefer already-loaded libaaudio.so to avoid linker namespace violations on API 31-36
     void* lib = dlopen("libaaudio.so", RTLD_NOW | RTLD_NOLOAD);
     if (!lib) {
-        // Fallback only if API >= 26 exists
         auto rawDlopen = orig_dlopen.load(std::memory_order_acquire);
         if (rawDlopen) lib = rawDlopen("libaaudio.so", RTLD_NOW);
     }
@@ -253,8 +324,9 @@ uint64_t monotonicMs() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
 }
 
-// Non-blocking try_lock hot-reload using nanosecond mtim + inode (catches rapid mute/preset taps!)
-void maybeReloadLiveConfig() {
+// Fallback file reload only if shared memfd was unavailable on an older kernel
+void maybeReloadLiveConfigFallback() {
+    if (g_sharedCfg != nullptr) return;
     uint64_t now = monotonicMs();
     uint64_t prev = g_lastCheckMs.load(std::memory_order_relaxed);
     if (now - prev < 300ull) return;
@@ -267,18 +339,15 @@ void maybeReloadLiveConfig() {
         struct stat st{};
         if (stat(path.c_str(), &st) != 0) continue;
         if (st.st_size != static_cast<off_t>(sizeof(VoiceConfigPacket))) continue;
-
-        bool unchanged = (st.st_mtim.tv_sec == g_lastLiveSec &&
-                          st.st_mtim.tv_nsec == g_lastLiveNsec &&
-                          st.st_ino == g_lastLiveIno);
-        if (unchanged) return;
+        if (st.st_mtim.tv_sec == g_lastLiveSec &&
+            st.st_mtim.tv_nsec == g_lastLiveNsec &&
+            st.st_ino == g_lastLiveIno) return;
 
         FILE* fp = std::fopen(path.c_str(), "rb");
         if (!fp) continue;
         VoiceConfigPacket pkt{};
         size_t n = std::fread(&pkt, 1, sizeof(pkt), fp);
         std::fclose(fp);
-
         if (n == sizeof(pkt) && isConfigValid(pkt)) {
             publishActiveConfig(pkt);
             g_lastLiveSec = st.st_mtim.tv_sec;
@@ -289,21 +358,306 @@ void maybeReloadLiveConfig() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Pure-Zygisk Java android.media.AudioRecord JNI Hooks (NO LSPosed required!)
+// -----------------------------------------------------------------------------
+jint getRecordKey(JNIEnv* env, jobject thiz) {
+    if (!thiz) return 0;
+    if (!g_midIdentityHash) {
+        jclass localSys = env->FindClass("java/lang/System");
+        if (localSys) {
+            g_systemClass = static_cast<jclass>(env->NewGlobalRef(localSys));
+            g_midIdentityHash = env->GetStaticMethodID(g_systemClass, "identityHashCode", "(Ljava/lang/Object;)I");
+            env->DeleteLocalRef(localSys);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (!g_midIdentityHash || !g_systemClass) return 0;
+    jint key = env->CallStaticIntMethod(g_systemClass, g_midIdentityHash, thiz);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return 0;
+    }
+    return key;
+}
+
+std::shared_ptr<JavaRecordSession> getOrCreateJavaSession(JNIEnv* env, jobject thiz) {
+    jint key = getRecordKey(env, thiz);
+    if (key == 0) return nullptr;
+
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        auto it = g_javaRecords.find(key);
+        if (it != g_javaRecords.end()) return it->second;
+    }
+
+    if (!g_midGetSampleRate) {
+        jclass arCls = env->GetObjectClass(thiz);
+        if (arCls) {
+            g_midGetSampleRate   = env->GetMethodID(arCls, "getSampleRate", "()I");
+            g_midGetChannelCount = env->GetMethodID(arCls, "getChannelCount", "()I");
+            g_midGetAudioFormat  = env->GetMethodID(arCls, "getAudioFormat", "()I");
+            env->DeleteLocalRef(arCls);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+
+    jint sr  = g_midGetSampleRate   ? env->CallIntMethod(thiz, g_midGetSampleRate)   : 48000;
+    jint ch  = g_midGetChannelCount ? env->CallIntMethod(thiz, g_midGetChannelCount) : 1;
+    jint enc = g_midGetAudioFormat  ? env->CallIntMethod(thiz, g_midGetAudioFormat)  : ENCODING_PCM_16BIT;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
+    auto sess = std::make_shared<JavaRecordSession>();
+    sess->sampleRate = (sr >= 8000 && sr <= 192000) ? sr : 48000;
+    sess->channels   = (ch >= 1 && ch <= 8) ? ch : 1;
+    sess->encoding   = enc;
+
+    VoiceConfigPacket cfg = readActiveConfig();
+    sess->dsp.prepare(sess->sampleRate, sess->channels);
+    sess->dsp.setConfig(cfg);
+    sess->lastSeq = cfg.sequence;
+    sess->lastFlags = cfg.flags;
+
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    auto [it, inserted] = g_javaRecords.emplace(key, sess);
+    return it->second;
+}
+
+inline void syncJavaSessionConfig(JavaRecordSession* sess, const VoiceConfigPacket& cfg) {
+    if (sess->lastSeq != cfg.sequence || sess->lastFlags != cfg.flags) {
+        sess->dsp.setConfig(cfg);
+        sess->lastSeq = cfg.sequence;
+        sess->lastFlags = cfg.flags;
+    }
+}
+
+jint hooked_AR_readByte(
+    JNIEnv* env, jobject thiz, jbyteArray audioData,
+    jint offsetInBytes, jint sizeInBytes, jboolean isBlocking
+) {
+    if (!orig_AR_readByte) return -3;
+    jint read = orig_AR_readByte(env, thiz, audioData, offsetInBytes, sizeInBytes, isBlocking);
+    if (read <= 0 || !audioData || offsetInBytes < 0) return read;
+
+    maybeReloadLiveConfigFallback();
+    VoiceConfigPacket cfg = readActiveConfig();
+    bool enabled  = (cfg.flags & kFlagEnabled) != 0;
+    bool hardMute = (cfg.flags & kFlagMuteMic) != 0;
+    bool zeroLeak = (cfg.flags & kFlagZeroLeak) != 0;
+    if (!enabled && !hardMute) return read;
+
+    auto sess = getOrCreateJavaSession(env, thiz);
+    if (!sess) return read;
+    jsize len = env->GetArrayLength(audioData);
+    if (static_cast<jlong>(offsetInBytes) + read > len) return read;
+
+    jbyte* ptr = env->GetByteArrayElements(audioData, nullptr);
+    if (!ptr) return read;
+    uint8_t* bp = reinterpret_cast<uint8_t*>(ptr + offsetInBytes);
+
+    {
+        std::lock_guard<std::mutex> lock(sess->lock);
+        syncJavaSessionConfig(sess.get(), cfg);
+        if (hardMute) {
+            std::memset(bp, (sess->encoding == ENCODING_PCM_8BIT) ? 128 : 0, static_cast<size_t>(read));
+        } else if (sess->encoding == ENCODING_PCM_16BIT) {
+            int frames = (read / 2) / sess->channels;
+            if (frames > 0) {
+                if (isAligned<int16_t>(bp)) {
+                    sess->dsp.processPcm16(reinterpret_cast<int16_t*>(bp), frames, sess->channels);
+                } else {
+                    size_t used = static_cast<size_t>(frames) * sess->channels * 2u;
+                    std::vector<int16_t> tmp(static_cast<size_t>(frames) * sess->channels);
+                    std::memcpy(tmp.data(), bp, used);
+                    sess->dsp.processPcm16(tmp.data(), frames, sess->channels);
+                    std::memcpy(bp, tmp.data(), used);
+                }
+            }
+        } else if (sess->encoding == ENCODING_PCM_FLOAT) {
+            int frames = (read / 4) / sess->channels;
+            if (frames > 0) {
+                if (isAligned<float>(bp)) {
+                    sess->dsp.processFloat32(reinterpret_cast<float*>(bp), frames, sess->channels);
+                } else {
+                    size_t used = static_cast<size_t>(frames) * sess->channels * 4u;
+                    std::vector<float> tmp(static_cast<size_t>(frames) * sess->channels);
+                    std::memcpy(tmp.data(), bp, used);
+                    sess->dsp.processFloat32(tmp.data(), frames, sess->channels);
+                    std::memcpy(bp, tmp.data(), used);
+                }
+            }
+        } else if (sess->encoding == ENCODING_PCM_8BIT) {
+            int frames = read / sess->channels;
+            if (frames > 0) sess->dsp.processPcm8(bp, frames, sess->channels);
+        } else if (zeroLeak) {
+            std::memset(bp, 0, static_cast<size_t>(read));
+        }
+    }
+
+    env->ReleaseByteArrayElements(audioData, ptr, 0);
+    return read;
+}
+
+jint hooked_AR_readShort(
+    JNIEnv* env, jobject thiz, jshortArray audioData,
+    jint offsetInShorts, jint sizeInShorts, jboolean isBlocking
+) {
+    if (!orig_AR_readShort) return -3;
+    jint read = orig_AR_readShort(env, thiz, audioData, offsetInShorts, sizeInShorts, isBlocking);
+    if (read <= 0 || !audioData || offsetInShorts < 0) return read;
+
+    maybeReloadLiveConfigFallback();
+    VoiceConfigPacket cfg = readActiveConfig();
+    bool enabled  = (cfg.flags & kFlagEnabled) != 0;
+    bool hardMute = (cfg.flags & kFlagMuteMic) != 0;
+    if (!enabled && !hardMute) return read;
+
+    auto sess = getOrCreateJavaSession(env, thiz);
+    if (!sess) return read;
+    jsize len = env->GetArrayLength(audioData);
+    if (static_cast<jlong>(offsetInShorts) + read > len) return read;
+
+    jshort* ptr = env->GetShortArrayElements(audioData, nullptr);
+    if (!ptr) return read;
+    {
+        std::lock_guard<std::mutex> lock(sess->lock);
+        syncJavaSessionConfig(sess.get(), cfg);
+        int frames = read / sess->channels;
+        if (hardMute) {
+            std::memset(ptr + offsetInShorts, 0, static_cast<size_t>(read) * sizeof(jshort));
+        } else if (frames > 0) {
+            sess->dsp.processPcm16(reinterpret_cast<int16_t*>(ptr + offsetInShorts), frames, sess->channels);
+        }
+    }
+    env->ReleaseShortArrayElements(audioData, ptr, 0);
+    return read;
+}
+
+jint hooked_AR_readFloat(
+    JNIEnv* env, jobject thiz, jfloatArray audioData,
+    jint offsetInFloats, jint sizeInFloats, jboolean isBlocking
+) {
+    if (!orig_AR_readFloat) return -3;
+    jint read = orig_AR_readFloat(env, thiz, audioData, offsetInFloats, sizeInFloats, isBlocking);
+    if (read <= 0 || !audioData || offsetInFloats < 0) return read;
+
+    maybeReloadLiveConfigFallback();
+    VoiceConfigPacket cfg = readActiveConfig();
+    bool enabled  = (cfg.flags & kFlagEnabled) != 0;
+    bool hardMute = (cfg.flags & kFlagMuteMic) != 0;
+    if (!enabled && !hardMute) return read;
+
+    auto sess = getOrCreateJavaSession(env, thiz);
+    if (!sess) return read;
+    jsize len = env->GetArrayLength(audioData);
+    if (static_cast<jlong>(offsetInFloats) + read > len) return read;
+
+    jfloat* ptr = env->GetFloatArrayElements(audioData, nullptr);
+    if (!ptr) return read;
+    {
+        std::lock_guard<std::mutex> lock(sess->lock);
+        syncJavaSessionConfig(sess.get(), cfg);
+        int frames = read / sess->channels;
+        if (hardMute) {
+            std::memset(ptr + offsetInFloats, 0, static_cast<size_t>(read) * sizeof(jfloat));
+        } else if (frames > 0) {
+            sess->dsp.processFloat32(ptr + offsetInFloats, frames, sess->channels);
+        }
+    }
+    env->ReleaseFloatArrayElements(audioData, ptr, 0);
+    return read;
+}
+
+jint hooked_AR_readBuf(
+    JNIEnv* env, jobject thiz, jobject audioBuffer,
+    jint sizeInBytes, jboolean isBlocking
+) {
+    if (!orig_AR_readBuf) return -3;
+    jint read = orig_AR_readBuf(env, thiz, audioBuffer, sizeInBytes, isBlocking);
+    if (read <= 0 || !audioBuffer) return read;
+
+    maybeReloadLiveConfigFallback();
+    VoiceConfigPacket cfg = readActiveConfig();
+    bool enabled  = (cfg.flags & kFlagEnabled) != 0;
+    bool hardMute = (cfg.flags & kFlagMuteMic) != 0;
+    bool zeroLeak = (cfg.flags & kFlagZeroLeak) != 0;
+    if (!enabled && !hardMute) return read;
+
+    auto sess = getOrCreateJavaSession(env, thiz);
+    if (!sess) return read;
+    // Per AOSP android_media_AudioRecord_readInDirectBuffer: JNI writes from offset 0!
+    auto* base = static_cast<uint8_t*>(env->GetDirectBufferAddress(audioBuffer));
+    jlong cap = env->GetDirectBufferCapacity(audioBuffer);
+    if (!base || cap <= 0 || read > cap) return read;
+
+    std::lock_guard<std::mutex> lock(sess->lock);
+    syncJavaSessionConfig(sess.get(), cfg);
+    if (hardMute) {
+        std::memset(base, (sess->encoding == ENCODING_PCM_8BIT) ? 128 : 0, static_cast<size_t>(read));
+    } else if (sess->encoding == ENCODING_PCM_FLOAT) {
+        int frames = (read / 4) / sess->channels;
+        if (frames > 0) sess->dsp.processFloat32(reinterpret_cast<float*>(base), frames, sess->channels);
+    } else if (sess->encoding == ENCODING_PCM_8BIT) {
+        int frames = read / sess->channels;
+        if (frames > 0) sess->dsp.processPcm8(base, frames, sess->channels);
+    } else if (sess->encoding == ENCODING_PCM_16BIT) {
+        int frames = (read / 2) / sess->channels;
+        if (frames > 0) sess->dsp.processPcm16(reinterpret_cast<int16_t*>(base), frames, sess->channels);
+    } else if (zeroLeak) {
+        std::memset(base, 0, static_cast<size_t>(read));
+    }
+    return read;
+}
+
+void hooked_AR_release(JNIEnv* env, jobject thiz) {
+    jint key = getRecordKey(env, thiz);
+    if (key != 0) {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        g_javaRecords.erase(key);
+    }
+    if (orig_AR_release) orig_AR_release(env, thiz);
+}
+
+void installJavaAudioRecordHooks(zygisk::Api* api, JNIEnv* env) {
+    JNINativeMethod methods[] = {
+        {"native_read_in_byte_array",    "([BIIZ)I",                 reinterpret_cast<void*>(hooked_AR_readByte)},
+        {"native_read_in_short_array",   "([SIIZ)I",                 reinterpret_cast<void*>(hooked_AR_readShort)},
+        {"native_read_in_float_array",   "([FIIZ)I",                 reinterpret_cast<void*>(hooked_AR_readFloat)},
+        {"native_read_in_direct_buffer", "(Ljava/lang/Object;IZ)I",  reinterpret_cast<void*>(hooked_AR_readBuf)},
+        {"native_release",               "()V",                      reinterpret_cast<void*>(hooked_AR_release)},
+    };
+    api->hookJniNativeMethods(env, "android/media/AudioRecord", methods, 5);
+    orig_AR_readByte  = reinterpret_cast<Fn_AR_readByte>(methods[0].fnPtr);
+    orig_AR_readShort = reinterpret_cast<Fn_AR_readShort>(methods[1].fnPtr);
+    orig_AR_readFloat = reinterpret_cast<Fn_AR_readFloat>(methods[2].fnPtr);
+    orig_AR_readBuf   = reinterpret_cast<Fn_AR_readBuf>(methods[3].fnPtr);
+    orig_AR_release   = reinterpret_cast<Fn_AR_release>(methods[4].fnPtr);
+
+    LOGI("Hooked Java AudioRecord JNI in %s (byte=%d short=%d float=%d buf=%d rel=%d)",
+         g_packageName.c_str(),
+         orig_AR_readByte != nullptr, orig_AR_readShort != nullptr,
+         orig_AR_readFloat != nullptr, orig_AR_readBuf != nullptr,
+         orig_AR_release != nullptr);
+}
+
+// -----------------------------------------------------------------------------
+// AAudio Hooks
+// -----------------------------------------------------------------------------
 size_t bytesPerAAudioSample(aaudio_format_t format) {
     switch (format) {
         case AAUDIO_FORMAT_PCM_FLOAT:      return 4u;
         case AAUDIO_FORMAT_PCM_I32:        return 4u;
         case AAUDIO_FORMAT_PCM_I24_PACKED: return 3u;
         case AAUDIO_FORMAT_PCM_I16:        return 2u;
-        default:                           return 4u; // conservative safe zero-leak sizing
+        default:                           return 4u;
     }
 }
 
 void zeroAudioBuffer(void* audioData, int32_t numFrames, int actualChannels, aaudio_format_t format) {
     if (!audioData || numFrames <= 0 || actualChannels <= 0) return;
-    size_t sampleSize = bytesPerAAudioSample(format);
     std::memset(audioData, 0,
-                static_cast<size_t>(numFrames) * static_cast<size_t>(actualChannels) * sampleSize);
+                static_cast<size_t>(numFrames) * static_cast<size_t>(actualChannels) *
+                bytesPerAAudioSample(format));
 }
 
 std::shared_ptr<StreamInfo> getOrCreateStreamInfo(AAudioStream* stream) {
@@ -314,14 +668,11 @@ std::shared_ptr<StreamInfo> getOrCreateStreamInfo(AAudioStream* stream) {
     }
 
     auto getDir = orig_AAudio_getDirection.load(std::memory_order_acquire);
-    // Default unknown direction to -1 so we NEVER accidentally mute remote speaker playback!
     aaudio_direction_t dir = getDir ? getDir(stream) : -1;
-    if (dir != AAUDIO_DIRECTION_INPUT) {
-        return nullptr;
-    }
+    if (dir != AAUDIO_DIRECTION_INPUT) return nullptr;
 
-    auto getSr = orig_AAudio_getSampleRate.load(std::memory_order_acquire);
-    auto getCh = orig_AAudio_getChannelCount.load(std::memory_order_acquire);
+    auto getSr  = orig_AAudio_getSampleRate.load(std::memory_order_acquire);
+    auto getCh  = orig_AAudio_getChannelCount.load(std::memory_order_acquire);
     auto getFmt = orig_AAudio_getFormat.load(std::memory_order_acquire);
 
     auto info = std::make_shared<StreamInfo>();
@@ -347,16 +698,12 @@ std::shared_ptr<StreamInfo> getOrCreateStreamInfo(AAudioStream* stream) {
 void processCaptureBuffer(AAudioStream* stream, void* audioData, int32_t numFrames) {
     if (!stream || !audioData || numFrames <= 0) return;
 
-    // Fast path: skip playback streams immediately before any allocation/config reload!
     auto getDir = orig_AAudio_getDirection.load(std::memory_order_acquire);
-    if (getDir && getDir(stream) != AAUDIO_DIRECTION_INPUT) {
-        return;
-    }
+    if (getDir && getDir(stream) != AAUDIO_DIRECTION_INPUT) return;
 
-    maybeReloadLiveConfig();
-
+    maybeReloadLiveConfigFallback();
     const VoiceConfigPacket cfg = readActiveConfig();
-    const bool enabled = (cfg.flags & kFlagEnabled) != 0;
+    const bool enabled  = (cfg.flags & kFlagEnabled) != 0;
     const bool hardMute = (cfg.flags & kFlagMuteMic) != 0;
     const bool zeroLeak = (cfg.flags & kFlagZeroLeak) != 0;
     if (!enabled && !hardMute) return;
@@ -371,7 +718,6 @@ void processCaptureBuffer(AAudioStream* stream, void* audioData, int32_t numFram
         zeroAudioBuffer(audioData, numFrames, info->actualChannels, info->format);
         return;
     }
-
     if (info->lastSeq != cfg.sequence || info->lastFlags != cfg.flags) {
         info->dsp.setConfig(cfg);
         info->lastSeq = cfg.sequence;
@@ -387,14 +733,8 @@ void processCaptureBuffer(AAudioStream* stream, void* audioData, int32_t numFram
     }
 }
 
-// -----------------------------------------------------------------------------
-// AAudio Hooks
-// -----------------------------------------------------------------------------
 aaudio_result_t hooked_AAudioStream_read(
-    AAudioStream* stream,
-    void* buffer,
-    int32_t numFrames,
-    int64_t timeoutNanoseconds
+    AAudioStream* stream, void* buffer, int32_t numFrames, int64_t timeoutNanoseconds
 ) {
     auto fn = orig_AAudio_read.load(std::memory_order_acquire);
     if (!fn) {
@@ -411,24 +751,16 @@ aaudio_result_t hooked_AAudioStream_read(
 }
 
 aaudio_data_callback_result_t proxy_AAudioDataCallback(
-    AAudioStream* stream,
-    void* userData,
-    void* audioData,
-    int32_t numFrames
+    AAudioStream* stream, void* userData, void* audioData, int32_t numFrames
 ) {
     auto* wrap = static_cast<CallbackWrapper*>(userData);
-    if (!wrap || !wrap->realCb) return 1; // AAUDIO_CALLBACK_RESULT_STOP
-
-    if (audioData && numFrames > 0) {
-        processCaptureBuffer(stream, audioData, numFrames);
-    }
+    if (!wrap || !wrap->realCb) return 1;
+    if (audioData && numFrames > 0) processCaptureBuffer(stream, audioData, numFrames);
     return wrap->realCb(stream, wrap->realUserData, audioData, numFrames);
 }
 
 void hooked_AAudioStreamBuilder_setDataCallback(
-    AAudioStreamBuilder* builder,
-    AAudioStream_dataCallback callback,
-    void* userData
+    AAudioStreamBuilder* builder, AAudioStream_dataCallback callback, void* userData
 ) {
     auto fn = orig_AAudioBuilder_setDataCallback.load(std::memory_order_acquire);
     if (!fn) return;
@@ -437,7 +769,6 @@ void hooked_AAudioStreamBuilder_setDataCallback(
         return;
     }
 
-    // Deduplicate wrapper allocation by (callback, userData) pair; never delete early!
     CallbackWrapper* wrap = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -474,13 +805,12 @@ aaudio_result_t hooked_AAudioStream_close(AAudioStream* stream) {
 }
 
 // -----------------------------------------------------------------------------
-// OpenSL ES Recorder Capture Hooks (with Destroy cleanup & Enqueue rollback)
+// OpenSL ES Recorder Capture Hooks
 // -----------------------------------------------------------------------------
 void proxy_SlRecorderCallback(SLAndroidSimpleBufferQueueItf bq, void* context) {
     slAndroidSimpleBufferQueueCallback realCb = nullptr;
     void* realCtx = nullptr;
-
-    maybeReloadLiveConfig();
+    maybeReloadLiveConfigFallback();
     const VoiceConfigPacket cfg = readActiveConfig();
 
     {
@@ -494,7 +824,7 @@ void proxy_SlRecorderCallback(SLAndroidSimpleBufferQueueItf bq, void* context) {
             if (!st->queue.empty()) {
                 SlQueuedBuf buf = st->queue.front();
                 st->queue.pop_front();
-                const bool enabled = (cfg.flags & kFlagEnabled) != 0;
+                const bool enabled  = (cfg.flags & kFlagEnabled) != 0;
                 const bool hardMute = (cfg.flags & kFlagMuteMic) != 0;
                 const bool zeroLeak = (cfg.flags & kFlagZeroLeak) != 0;
                 if (buf.data && buf.sizeBytes > 0 && (enabled || hardMute)) {
@@ -523,7 +853,6 @@ void proxy_SlRecorderCallback(SLAndroidSimpleBufferQueueItf bq, void* context) {
             }
         }
     }
-
     if (realCb) realCb(bq, realCtx);
 }
 
@@ -537,29 +866,22 @@ SLresult hooked_SlEnqueue(SLAndroidSimpleBufferQueueItf self, const void* pBuffe
             st->queue.push_back(SlQueuedBuf{const_cast<void*>(pBuffer), size});
         }
     }
-    if (!st || !st->origVtable || !st->origVtable->Enqueue) {
-        return SL_RESULT_INTERNAL_ERROR;
-    }
+    if (!st || !st->origVtable || !st->origVtable->Enqueue) return SL_RESULT_INTERNAL_ERROR;
 
     SLresult res = st->origVtable->Enqueue(self, pBuffer, size);
     if (res != SL_RESULT_SUCCESS) {
-        // Rollback queued entry so failed Enqueue never desyncs callback buffer order!
         std::lock_guard<std::mutex> lock(g_stateMutex);
         auto it = g_slQueues.find(self);
         if (it != g_slQueues.end() && !it->second->queue.empty()) {
             auto& q = it->second->queue;
-            if (q.back().data == pBuffer && q.back().sizeBytes == size) {
-                q.pop_back();
-            }
+            if (q.back().data == pBuffer && q.back().sizeBytes == size) q.pop_back();
         }
     }
     return res;
 }
 
 SLresult hooked_SlRegisterCallback(
-    SLAndroidSimpleBufferQueueItf self,
-    slAndroidSimpleBufferQueueCallback callback,
-    void* pContext
+    SLAndroidSimpleBufferQueueItf self, slAndroidSimpleBufferQueueCallback callback, void* pContext
 ) {
     SlRecorderState* st = nullptr;
     {
@@ -587,14 +909,11 @@ SLresult hooked_SlClear(SLAndroidSimpleBufferQueueItf self) {
             st->queue.clear();
         }
     }
-    if (st && st->origVtable && st->origVtable->Clear) {
-        return st->origVtable->Clear(self);
-    }
+    if (st && st->origVtable && st->origVtable->Clear) return st->origVtable->Clear(self);
     return SL_RESULT_INTERNAL_ERROR;
 }
 
 void hooked_SlRecorderDestroy(SLObjectItf self) {
-    // Call original Destroy first so OpenSL stops delivering callbacks before freeing state!
     void (*origDestroy)(SLObjectItf) = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -618,11 +937,7 @@ void hooked_SlRecorderDestroy(SLObjectItf self) {
     delete toDelete;
 }
 
-SLresult hooked_SlRecorderGetInterface(
-    SLObjectItf self,
-    const SLInterfaceID iid,
-    void* pInterface
-) {
+SLresult hooked_SlRecorderGetInterface(SLObjectItf self, const SLInterfaceID iid, void* pInterface) {
     SLresult (*origGetItf)(SLObjectItf, const SLInterfaceID, void*) = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -649,9 +964,6 @@ SLresult hooked_SlRecorderGetInterface(
                 if (makePageWritable(mutableSlot, sizeof(void*), false)) {
                     __atomic_store_n(mutableSlot, &st->patchedVtable, __ATOMIC_RELEASE);
                     g_slQueues[bq] = st;
-                    LOGI("Hooked OpenSL ES recorder queue in %s (%dHz %dch %dbit float=%d)",
-                         g_packageName.c_str(), st->sampleRate, st->channels,
-                         st->bitsPerSample, st->isFloat ? 1 : 0);
                 }
             }
         }
@@ -660,13 +972,8 @@ SLresult hooked_SlRecorderGetInterface(
 }
 
 SLresult hooked_SlCreateAudioRecorder(
-    SLEngineItf self,
-    SLObjectItf* pRecorder,
-    SLDataSource* pAudioSrc,
-    SLDataSink* pAudioSnk,
-    SLuint32 numInterfaces,
-    const SLInterfaceID* pInterfaceIds,
-    const SLboolean* pInterfaceRequired
+    SLEngineItf self, SLObjectItf* pRecorder, SLDataSource* pAudioSrc, SLDataSink* pAudioSnk,
+    SLuint32 numInterfaces, const SLInterfaceID* pInterfaceIds, const SLboolean* pInterfaceRequired
 ) {
     SLresult (*origCreate)(
         SLEngineItf, SLObjectItf*, SLDataSource*, SLDataSink*,
@@ -681,9 +988,7 @@ SLresult hooked_SlCreateAudioRecorder(
         self, pRecorder, pAudioSrc, pAudioSnk, numInterfaces, pInterfaceIds, pInterfaceRequired);
 
     if (res == SL_RESULT_SUCCESS && pRecorder && *pRecorder) {
-        int sr = 48000;
-        int ch = 1;
-        int bps = 16;
+        int sr = 48000, ch = 1, bps = 16;
         bool isFloat = false;
         if (pAudioSnk && pAudioSnk->pFormat) {
             auto* baseFmt = static_cast<SLDataFormat_PCM*>(pAudioSnk->pFormat);
@@ -716,17 +1021,13 @@ SLresult hooked_SlCreateAudioRecorder(
 
         if (!g_recorderObjPatched.load(std::memory_order_acquire) && **pRecorder) {
             auto* vtbl = const_cast<SLObjectItf_*>(**pRecorder);
-            // Save original only if page patch succeeds!
             SLObjectItf_ snapshot = *vtbl;
             if (makePageWritable(vtbl, sizeof(SLObjectItf_), false)) {
                 g_origRecorderObjVtable = snapshot;
-                // Guard against double-patching shared IObject_itf
-                if (vtbl->GetInterface != hooked_SlRecorderGetInterface) {
+                if (vtbl->GetInterface != hooked_SlRecorderGetInterface)
                     vtbl->GetInterface = hooked_SlRecorderGetInterface;
-                }
-                if (vtbl->Destroy != hooked_SlRecorderDestroy) {
+                if (vtbl->Destroy != hooked_SlRecorderDestroy)
                     vtbl->Destroy = hooked_SlRecorderDestroy;
-                }
                 makePageWritable(vtbl, sizeof(SLObjectItf_), true);
                 g_recorderObjPatched.store(true, std::memory_order_release);
             }
@@ -735,11 +1036,7 @@ SLresult hooked_SlCreateAudioRecorder(
     return res;
 }
 
-SLresult hooked_SlEngineGetInterface(
-    SLObjectItf self,
-    const SLInterfaceID iid,
-    void* pInterface
-) {
+SLresult hooked_SlEngineGetInterface(SLObjectItf self, const SLInterfaceID iid, void* pInterface) {
     SLresult (*origGetItf)(SLObjectItf, const SLInterfaceID, void*) = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -761,7 +1058,6 @@ SLresult hooked_SlEngineGetInterface(
                     vtbl->CreateAudioRecorder = hooked_SlCreateAudioRecorder;
                     makePageWritable(vtbl, sizeof(SLEngineItf_), true);
                     g_enginePatched.store(true, std::memory_order_release);
-                    LOGI("Hooked OpenSL ES SLEngineItf::CreateAudioRecorder in %s", g_packageName.c_str());
                 }
             }
         }
@@ -770,12 +1066,8 @@ SLresult hooked_SlEngineGetInterface(
 }
 
 SLresult hooked_slCreateEngine(
-    SLObjectItf* pEngine,
-    SLuint32 numOptions,
-    const SLEngineOption* pEngineOptions,
-    SLuint32 numInterfaces,
-    const SLInterfaceID* pInterfaceIds,
-    const SLboolean* pInterfaceRequired
+    SLObjectItf* pEngine, SLuint32 numOptions, const SLEngineOption* pEngineOptions,
+    SLuint32 numInterfaces, const SLInterfaceID* pInterfaceIds, const SLboolean* pInterfaceRequired
 ) {
     auto fn = orig_slCreateEngine.load(std::memory_order_acquire);
     if (!fn) {
@@ -804,7 +1096,6 @@ SLresult hooked_slCreateEngine(
     return res;
 }
 
-// Intercept dlsym() ONLY inside app libraries, forwarding real caller addr to __loader_dlsym!
 __attribute__((noinline))
 void* hooked_dlsym(void* handle, const char* symbol) {
     const void* caller = __builtin_return_address(0);
@@ -841,12 +1132,10 @@ void installAudioHooksLocked() {
     void* dummySl = reinterpret_cast<void*>(orig_slCreateEngine.load(std::memory_order_acquire));
     void* dummySym = reinterpret_cast<void*>(orig_dlsym.load(std::memory_order_acquire));
 
-    // Audio API symbols: patch across app & non-core libraries
     int pRead = vf_plt::hookSymbolAllLoaded("AAudioStream_read", reinterpret_cast<void*>(hooked_AAudioStream_read), &dummyRead, nullptr, true);
     int pCb   = vf_plt::hookSymbolAllLoaded("AAudioStreamBuilder_setDataCallback", reinterpret_cast<void*>(hooked_AAudioStreamBuilder_setDataCallback), &dummyCb, nullptr, true);
     int pCl   = vf_plt::hookSymbolAllLoaded("AAudioStream_close", reinterpret_cast<void*>(hooked_AAudioStream_close), &dummyClose, nullptr, true);
     int pSl   = vf_plt::hookSymbolAllLoaded("slCreateEngine", reinterpret_cast<void*>(hooked_slCreateEngine), &dummySl, nullptr, true);
-    // CRITICAL: NEVER patch dlsym inside /system, /vendor, /apex, /product (breaks HWUI/Binder/GPU!)
     int pSym  = vf_plt::hookSymbolAllLoaded("dlsym", reinterpret_cast<void*>(hooked_dlsym), &dummySym, nullptr, true);
 
     if (!orig_AAudio_read.load() && dummyRead) orig_AAudio_read.store(reinterpret_cast<Fn_AAudio_read>(dummyRead), std::memory_order_release);
@@ -866,17 +1155,14 @@ void installAudioHooks() {
     installAudioHooksLocked();
 }
 
-// Preserve caller return address for Android 7-16 Bionic linker namespace resolution!
 __attribute__((noinline))
 void* hooked_dlopen(const char* filename, int flags) {
     thread_local bool inHook = false;
     const void* caller = __builtin_return_address(0);
     resolveLoaderSymbolsOnce();
-
     auto ld = loader_dlopen.load(std::memory_order_acquire);
     auto orig = orig_dlopen.load(std::memory_order_acquire);
     void* handle = ld ? ld(filename, flags, caller) : (orig ? orig(filename, flags) : nullptr);
-
     if (handle && !inHook) {
         inHook = true;
         installAudioHooks();
@@ -890,12 +1176,9 @@ void* hooked_android_dlopen_ext(const char* filename, int flags, const void* ext
     thread_local bool inHook = false;
     const void* caller = __builtin_return_address(0);
     resolveLoaderSymbolsOnce();
-
     auto ld = loader_android_dlopen_ext.load(std::memory_order_acquire);
     auto orig = orig_android_dlopen_ext.load(std::memory_order_acquire);
-    void* handle = ld ? ld(filename, flags, extinfo, caller)
-                      : (orig ? orig(filename, flags, extinfo) : nullptr);
-
+    void* handle = ld ? ld(filename, flags, extinfo, caller) : (orig ? orig(filename, flags, extinfo) : nullptr);
     if (handle && !inHook) {
         inHook = true;
         installAudioHooks();
@@ -914,14 +1197,11 @@ void installAllHooksOnce() {
 
     void* d1 = nullptr;
     void* d2 = nullptr;
-    // CRITICAL: appLibsOnly = true so we NEVER touch /system, /vendor, /apex, /product loader slots!
     vf_plt::hookSymbolAllLoaded("dlopen", reinterpret_cast<void*>(hooked_dlopen), &d1, nullptr, true);
     vf_plt::hookSymbolAllLoaded("android_dlopen_ext", reinterpret_cast<void*>(hooked_android_dlopen_ext), &d2, nullptr, true);
     if (d1) orig_dlopen.store(reinterpret_cast<Fn_dlopen>(d1), std::memory_order_release);
     if (d2) orig_android_dlopen_ext.store(reinterpret_cast<Fn_android_dlopen_ext>(d2), std::memory_order_release);
 
-    // Lightweight background watcher: catches app .so libs loaded later via System.loadLibrary (libnativeloader)
-    // Strictly scans appLibsOnly — ZERO touch on /system, /vendor, /apex, HWUI, Binder, or GPU drivers!
     std::thread([]() {
         for (int i = 0; i < 60; ++i) {
             usleep(i < 20 ? 350000 : 1500000);
@@ -931,7 +1211,7 @@ void installAllHooksOnce() {
 }
 
 // -----------------------------------------------------------------------------
-// Companion IPC helpers
+// Socket & memfd SCM_RIGHTS helpers (Root Companion <-> App Process)
 // -----------------------------------------------------------------------------
 bool isValidPackageName(const std::string& pkg) {
     if (pkg.empty() || pkg.size() > 256) return false;
@@ -969,6 +1249,109 @@ bool writeExact(int fd, const void* buf, size_t len) {
         sent += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool sendFdWithByte(int sockFd, int fdToSend, uint8_t tag) {
+    struct iovec iov{&tag, 1};
+    char cmsgBuf[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsgBuf;
+    msg.msg_controllen = sizeof(cmsgBuf);
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), &fdToSend, sizeof(int));
+    return sendmsg(sockFd, &msg, 0) == 1;
+}
+
+int recvFdWithByte(int sockFd, uint8_t& tagOut) {
+    tagOut = 0;
+    struct iovec iov{&tagOut, 1};
+    char cmsgBuf[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsgBuf;
+    msg.msg_controllen = sizeof(cmsgBuf);
+    ssize_t n = recvmsg(sockFd, &msg, 0);
+    if (n != 1) return -1;
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) return -1;
+    int fd = -1;
+    std::memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
+    return fd;
+}
+
+// -----------------------------------------------------------------------------
+// Root Companion State (single memfd + 200ms watcher thread for live RAM sync!)
+// -----------------------------------------------------------------------------
+int g_companionMemfd = -1;
+SharedConfigPage* g_companionPage = nullptr;
+std::once_flag g_companionInitOnce;
+
+void companionWritePacket(const VoiceConfigPacket& pkt) {
+    if (!g_companionPage || !isConfigValid(pkt)) return;
+    uint32_t s = g_companionPage->seq.load(std::memory_order_relaxed);
+    g_companionPage->seq.store(s + 1u, std::memory_order_release); // odd = writing
+    g_companionPage->magic = kSharedMagic;
+    g_companionPage->packet = pkt;
+    g_companionPage->seq.store(s + 2u, std::memory_order_release); // even = stable
+}
+
+void ensureCompanionSharedMem() {
+    std::call_once(g_companionInitOnce, []() {
+        int fd = static_cast<int>(syscall(SYS_memfd_create, "vf_cfg", MFD_CLOEXEC));
+        if (fd < 0) return;
+        if (ftruncate(fd, static_cast<off_t>(kSharedPageSize)) != 0) {
+            close(fd);
+            return;
+        }
+        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW);
+
+        void* ptr = mmap(nullptr, kSharedPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (ptr == MAP_FAILED) {
+            close(fd);
+            return;
+        }
+        g_companionMemfd = fd;
+        g_companionPage = static_cast<SharedConfigPage*>(ptr);
+        g_companionPage->seq.store(0u, std::memory_order_relaxed);
+        g_companionPage->magic = kSharedMagic;
+        companionWritePacket(makeDefaultConfig());
+
+        // Watcher thread keeps memfd RAM page live-synced with /data/adb/voiceforge/config.bin!
+        std::thread([]() {
+            time_t lastSec = 0;
+            long lastNsec = 0;
+            ino_t lastIno = 0;
+            for (;;) {
+                struct stat st{};
+                if (stat(kConfigPathRoot, &st) == 0 &&
+                    st.st_size == static_cast<off_t>(sizeof(VoiceConfigPacket))) {
+                    if (st.st_mtim.tv_sec != lastSec ||
+                        st.st_mtim.tv_nsec != lastNsec ||
+                        st.st_ino != lastIno) {
+                        FILE* fp = std::fopen(kConfigPathRoot, "rb");
+                        if (fp) {
+                            VoiceConfigPacket loaded{};
+                            size_t n = std::fread(&loaded, 1, sizeof(loaded), fp);
+                            std::fclose(fp);
+                            if (n == sizeof(loaded) && isConfigValid(loaded)) {
+                                companionWritePacket(loaded);
+                                lastSec = st.st_mtim.tv_sec;
+                                lastNsec = st.st_mtim.tv_nsec;
+                                lastIno = st.st_ino;
+                            }
+                        }
+                    }
+                }
+                usleep(200000); // 200ms live update latency
+            }
+        }).detach();
+    });
 }
 
 bool isPackageTargetedByRoot(const std::string& pkg) {
@@ -1010,6 +1393,9 @@ void companionHandler(int fd) {
     if (!writeExact(fd, &targeted, 1)) return;
     if (!targeted) return;
 
+    ensureCompanionSharedMem();
+
+    // Load latest config immediately so app starts with exact current state
     VoiceConfigPacket pkt = makeDefaultConfig();
     FILE* fp = std::fopen(kConfigPathRoot, "rb");
     if (fp) {
@@ -1018,13 +1404,23 @@ void companionHandler(int fd) {
         std::fclose(fp);
         if (n == sizeof(loaded) && isConfigValid(loaded)) {
             pkt = loaded;
+            companionWritePacket(loaded);
         }
     }
-    writeExact(fd, &pkt, sizeof(pkt));
+
+    if (!writeExact(fd, &pkt, sizeof(pkt))) return;
+
+    // Pass read-only memfd for zero-syscall live in-call updates!
+    if (g_companionMemfd >= 0) {
+        sendFdWithByte(fd, g_companionMemfd, 1u);
+    } else {
+        uint8_t noFd = 0u;
+        writeExact(fd, &noFd, 1);
+    }
 }
 
 // -----------------------------------------------------------------------------
-// Zygisk Module Entry
+// Zygisk Module Entry (100% Standalone — Zero LSPosed Required!)
 // -----------------------------------------------------------------------------
 class VoiceForgeModule : public zygisk::ModuleBase {
 public:
@@ -1034,12 +1430,10 @@ public:
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {
-        // Never remain mapped inside system_server
         api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
-        // Never attach to AppZygote / WebView zygote processes
         if (!args || !args->nice_name || (args->is_child_zygote && *args->is_child_zygote)) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
@@ -1060,7 +1454,6 @@ public:
             return;
         }
 
-        // Capture exact app_data_dir (supports Work Profiles / Multi-User / Dual Apps!)
         std::string appDataDir;
         if (args->app_data_dir) {
             const char* rawDir = env_->GetStringUTFChars(args->app_data_dir, nullptr);
@@ -1091,22 +1484,38 @@ public:
                 g_cachePaths.push_back("/data/user/0/" + pkg + "/cache/vf_live.bin");
                 g_cachePaths.push_back("/data/data/" + pkg + "/cache/vf_live.bin");
                 isTargeted_ = true;
+
+                // Map live read-only shared memfd (zero syscalls during calls!)
+                uint8_t tag = 0;
+                int memfd = recvFdWithByte(cfd, tag);
+                if (memfd >= 0 && tag == 1u) {
+                    void* mapped = mmap(nullptr, kSharedPageSize, PROT_READ, MAP_SHARED, memfd, 0);
+                    if (mapped != MAP_FAILED) {
+                        g_sharedCfg = static_cast<SharedConfigPage*>(mapped);
+                    }
+                    close(memfd);
+                }
             }
         }
         close(cfd);
 
         if (!isTargeted_) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
         }
+
+        // Hook Java AudioRecord JNI directly through Zygisk API v5 — NO LSPosed needed!
+        installJavaAudioRecordHooks(api_, env_);
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
         if (!isTargeted_) return;
         const VoiceConfigPacket cfg = readActiveConfig();
-        LOGI("VoiceForge Zygisk active in %s (enabled=%d zeroLeak=%d)",
+        LOGI("VoiceForge pure-Zygisk active in %s (enabled=%d zeroLeak=%d liveMemfd=%d)",
              g_packageName.c_str(),
              (cfg.flags & kFlagEnabled) ? 1 : 0,
-             (cfg.flags & kFlagZeroLeak) ? 1 : 0);
+             (cfg.flags & kFlagZeroLeak) ? 1 : 0,
+             g_sharedCfg != nullptr ? 1 : 0);
         installAllHooksOnce();
     }
 

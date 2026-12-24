@@ -433,8 +433,8 @@ private fun TopHeaderBar(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MiniDotStatus("LSPosed", lsposedActive, VfEmerald)
                 MiniDotStatus("Zygisk", zygiskStatus.moduleInstalled, VfViolet)
+                MiniDotStatus("مزامنة حيّة", zygiskStatus.lastSyncOk || zygiskStatus.moduleInstalled, VfEmerald)
                 MiniDotStatus("الحماية", zeroLeak, VfCyan)
             }
         }

@@ -1,6 +1,6 @@
 id=voiceforge_zygisk
 name=VoiceForge Native Mic Engine (Zygisk)
-version=v3.1.0
-versionCode=32
+version=v3.2.0
+versionCode=33
 author=VoiceForge / STEW7-5
-description=Zygisk native AAudio/OpenSL DSP companion for VoiceForge LSPosed. Zero-leak real-time mic pitch, formant, EQ & voice effects for Google Meet, WhatsApp, Discord & more.
+description=Standalone pure-Zygisk voice changer & zero-leak mic DSP engine (Java AudioRecord JNI + AAudio + OpenSL ES + live memfd sync). No LSPosed required!
