@@ -66,7 +66,17 @@ void* getSelfBaseAddress() {
     return cached;
 }
 
-inline bool shouldSkipLibrary(const dl_phdr_info* info, const char* skipLibName) {
+inline bool isSystemLibraryPath(const char* name) {
+    if (!name || name[0] == '\0') return true;
+    return std::strncmp(name, "/system/", 8) == 0 ||
+           std::strncmp(name, "/vendor/", 8) == 0 ||
+           std::strncmp(name, "/product/", 9) == 0 ||
+           std::strncmp(name, "/system_ext/", 12) == 0 ||
+           std::strncmp(name, "/apex/", 6) == 0 ||
+           std::strncmp(name, "/odm/", 5) == 0;
+}
+
+inline bool shouldSkipLibrary(const dl_phdr_info* info, const char* skipLibName, bool appLibsOnly) {
     const char* name = info->dlpi_name;
     // Always skip our own Zygisk module by actual mapped base address (works for arm64-v8a.so / memfd:!)
     void* selfBase = getSelfBaseAddress();
@@ -74,6 +84,7 @@ inline bool shouldSkipLibrary(const dl_phdr_info* info, const char* skipLibName)
         return true;
     }
     if (!name || name[0] == '\0') return true;
+    if (appLibsOnly && isSystemLibraryPath(name)) return true;
     if (std::strstr(name, "libvoiceforge_zygisk") != nullptr) return true;
     if (std::strstr(name, "libzygisk") != nullptr) return true;
     if (std::strstr(name, "libc.so") != nullptr) return true;
@@ -84,6 +95,12 @@ inline bool shouldSkipLibrary(const dl_phdr_info* info, const char* skipLibName)
     if (std::strstr(name, "libnativeloader.so") != nullptr) return true;
     if (std::strstr(name, "libandroid_runtime.so") != nullptr) return true;
     if (std::strstr(name, "libopenjdk") != nullptr) return true;
+    if (std::strstr(name, "libhwui.so") != nullptr) return true;
+    if (std::strstr(name, "libbinder") != nullptr) return true;
+    if (std::strstr(name, "libGLES") != nullptr) return true;
+    if (std::strstr(name, "libEGL") != nullptr) return true;
+    if (std::strstr(name, "libvulkan") != nullptr) return true;
+    if (std::strstr(name, "libllvm") != nullptr) return true;
     if (std::strstr(name, "libaaudio.so") != nullptr) return true;
     if (std::strstr(name, "libOpenSLES.so") != nullptr) return true;
     if (std::strstr(name, "libwilhelm.so") != nullptr) return true;
@@ -308,6 +325,7 @@ struct IterContext {
     const char* symbolName;
     const char* onlyLibPath;
     const char* skipLibName;
+    bool appLibsOnly;
     void* newFunc;
     void** origOut;
     int totalPatched;
@@ -315,7 +333,7 @@ struct IterContext {
 
 int phdrCallback(struct dl_phdr_info* info, size_t, void* data) {
     auto* ctx = static_cast<IterContext*>(data);
-    if (shouldSkipLibrary(info, ctx->skipLibName)) return 0;
+    if (shouldSkipLibrary(info, ctx->skipLibName, ctx->appLibsOnly)) return 0;
     if (ctx->onlyLibPath && std::strstr(info->dlpi_name, ctx->onlyLibPath) == nullptr) return 0;
 
     ctx->totalPatched += patchDynamicObject(info, ctx->symbolName, ctx->newFunc, ctx->origOut);
@@ -328,9 +346,10 @@ int hookSymbolAllLoaded(
     const char* symbolName,
     void* newFunc,
     void** origOut,
-    const char* skipLibName
+    const char* skipLibName,
+    bool appLibsOnly
 ) {
-    IterContext ctx{symbolName, nullptr, skipLibName, newFunc, origOut, 0};
+    IterContext ctx{symbolName, nullptr, skipLibName, appLibsOnly, newFunc, origOut, 0};
     dl_iterate_phdr(phdrCallback, &ctx);
     return ctx.totalPatched;
 }
@@ -342,7 +361,7 @@ int hookSymbolInLibrary(
     void** origOut
 ) {
     if (!libPath) return 0;
-    IterContext ctx{symbolName, libPath, nullptr, newFunc, origOut, 0};
+    IterContext ctx{symbolName, libPath, nullptr, false, newFunc, origOut, 0};
     dl_iterate_phdr(phdrCallback, &ctx);
     return ctx.totalPatched;
 }

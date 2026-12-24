@@ -1,6 +1,6 @@
 id=voiceforge_zygisk
 name=VoiceForge Native Mic Engine (Zygisk)
-version=v3.0.0
-versionCode=30
+version=v3.0.1
+versionCode=31
 author=VoiceForge / STEW7-5
 description=Zygisk native AAudio/OpenSL DSP companion for VoiceForge LSPosed. Zero-leak real-time mic pitch, formant, EQ & voice effects for Google Meet, WhatsApp, Discord & more.

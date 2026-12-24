@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <thread>
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -74,6 +75,7 @@ using Fn_slCreateEngine = SLresult (*)(
     SLObjectItf*, SLuint32, const SLEngineOption*, SLuint32, const SLInterfaceID*, const SLboolean*
 );
 using Fn_dlsym = void* (*)(void*, const char*);
+using Fn_loader_dlsym = void* (*)(void*, const char*, const void*);
 using Fn_loader_dlopen = void* (*)(const char*, int, const void*);
 using Fn_loader_android_dlopen_ext = void* (*)(const char*, int, const void*, const void*);
 using Fn_dlopen = void* (*)(const char*, int);
@@ -162,6 +164,7 @@ std::atomic<Fn_AAudio_getDirection> orig_AAudio_getDirection{nullptr};
 std::atomic<Fn_AAudioBuilder_setDataCallback> orig_AAudioBuilder_setDataCallback{nullptr};
 std::atomic<Fn_slCreateEngine> orig_slCreateEngine{nullptr};
 std::atomic<Fn_dlsym> orig_dlsym{nullptr};
+std::atomic<Fn_loader_dlsym> loader_dlsym{nullptr};
 std::atomic<Fn_dlopen> orig_dlopen{nullptr};
 std::atomic<Fn_android_dlopen_ext> orig_android_dlopen_ext{nullptr};
 std::atomic<Fn_loader_dlopen> loader_dlopen{nullptr};
@@ -191,9 +194,11 @@ bool makePageWritable(const void* addr, size_t len, bool restoreReadOnly = false
 void resolveLoaderSymbolsOnce() {
     static std::once_flag once;
     std::call_once(once, []() {
+        auto ld0 = reinterpret_cast<Fn_loader_dlsym>(dlsym(RTLD_DEFAULT, "__loader_dlsym"));
         auto ld1 = reinterpret_cast<Fn_loader_dlopen>(dlsym(RTLD_DEFAULT, "__loader_dlopen"));
         auto ld2 = reinterpret_cast<Fn_loader_android_dlopen_ext>(
             dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext"));
+        if (ld0) loader_dlsym.store(ld0, std::memory_order_release);
         if (ld1) loader_dlopen.store(ld1, std::memory_order_release);
         if (ld2) loader_android_dlopen_ext.store(ld2, std::memory_order_release);
     });
@@ -799,8 +804,10 @@ SLresult hooked_slCreateEngine(
     return res;
 }
 
-// Intercept dlsym() so Oboe / WebRTC / Discord / Meet dynamic lookups cannot bypass us!
+// Intercept dlsym() ONLY inside app libraries, forwarding real caller addr to __loader_dlsym!
+__attribute__((noinline))
 void* hooked_dlsym(void* handle, const char* symbol) {
+    const void* caller = __builtin_return_address(0);
     if (symbol) {
         if (std::strcmp(symbol, "AAudioStream_read") == 0) {
             resolveAAudioSymbols();
@@ -818,6 +825,9 @@ void* hooked_dlsym(void* handle, const char* symbol) {
             return reinterpret_cast<void*>(hooked_slCreateEngine);
         }
     }
+    resolveLoaderSymbolsOnce();
+    auto ld = loader_dlsym.load(std::memory_order_acquire);
+    if (ld) return ld(handle, symbol, caller);
     auto fn = orig_dlsym.load(std::memory_order_acquire);
     return fn ? fn(handle, symbol) : dlsym(handle, symbol);
 }
@@ -831,11 +841,13 @@ void installAudioHooksLocked() {
     void* dummySl = reinterpret_cast<void*>(orig_slCreateEngine.load(std::memory_order_acquire));
     void* dummySym = reinterpret_cast<void*>(orig_dlsym.load(std::memory_order_acquire));
 
-    int pRead = vf_plt::hookSymbolAllLoaded("AAudioStream_read", reinterpret_cast<void*>(hooked_AAudioStream_read), &dummyRead);
-    int pCb   = vf_plt::hookSymbolAllLoaded("AAudioStreamBuilder_setDataCallback", reinterpret_cast<void*>(hooked_AAudioStreamBuilder_setDataCallback), &dummyCb);
-    int pCl   = vf_plt::hookSymbolAllLoaded("AAudioStream_close", reinterpret_cast<void*>(hooked_AAudioStream_close), &dummyClose);
-    int pSl   = vf_plt::hookSymbolAllLoaded("slCreateEngine", reinterpret_cast<void*>(hooked_slCreateEngine), &dummySl);
-    int pSym  = vf_plt::hookSymbolAllLoaded("dlsym", reinterpret_cast<void*>(hooked_dlsym), &dummySym);
+    // Audio API symbols: patch across app & non-core libraries
+    int pRead = vf_plt::hookSymbolAllLoaded("AAudioStream_read", reinterpret_cast<void*>(hooked_AAudioStream_read), &dummyRead, nullptr, true);
+    int pCb   = vf_plt::hookSymbolAllLoaded("AAudioStreamBuilder_setDataCallback", reinterpret_cast<void*>(hooked_AAudioStreamBuilder_setDataCallback), &dummyCb, nullptr, true);
+    int pCl   = vf_plt::hookSymbolAllLoaded("AAudioStream_close", reinterpret_cast<void*>(hooked_AAudioStream_close), &dummyClose, nullptr, true);
+    int pSl   = vf_plt::hookSymbolAllLoaded("slCreateEngine", reinterpret_cast<void*>(hooked_slCreateEngine), &dummySl, nullptr, true);
+    // CRITICAL: NEVER patch dlsym inside /system, /vendor, /apex, /product (breaks HWUI/Binder/GPU!)
+    int pSym  = vf_plt::hookSymbolAllLoaded("dlsym", reinterpret_cast<void*>(hooked_dlsym), &dummySym, nullptr, true);
 
     if (!orig_AAudio_read.load() && dummyRead) orig_AAudio_read.store(reinterpret_cast<Fn_AAudio_read>(dummyRead), std::memory_order_release);
     if (!orig_AAudioBuilder_setDataCallback.load() && dummyCb) orig_AAudioBuilder_setDataCallback.store(reinterpret_cast<Fn_AAudioBuilder_setDataCallback>(dummyCb), std::memory_order_release);
@@ -844,7 +856,7 @@ void installAudioHooksLocked() {
     if (!orig_dlsym.load() && dummySym) orig_dlsym.store(reinterpret_cast<Fn_dlsym>(dummySym), std::memory_order_release);
 
     if (pRead + pCb + pCl + pSl + pSym > 0) {
-        LOGI("Patched audio PLT slots in %s (read=%d cb=%d close=%d opensl=%d dlsym=%d)",
+        LOGI("Patched app audio PLT slots in %s (read=%d cb=%d close=%d opensl=%d dlsym=%d)",
              g_packageName.c_str(), pRead, pCb, pCl, pSl, pSym);
     }
 }
@@ -902,10 +914,20 @@ void installAllHooksOnce() {
 
     void* d1 = nullptr;
     void* d2 = nullptr;
-    vf_plt::hookSymbolAllLoaded("dlopen", reinterpret_cast<void*>(hooked_dlopen), &d1);
-    vf_plt::hookSymbolAllLoaded("android_dlopen_ext", reinterpret_cast<void*>(hooked_android_dlopen_ext), &d2);
+    // CRITICAL: appLibsOnly = true so we NEVER touch /system, /vendor, /apex, /product loader slots!
+    vf_plt::hookSymbolAllLoaded("dlopen", reinterpret_cast<void*>(hooked_dlopen), &d1, nullptr, true);
+    vf_plt::hookSymbolAllLoaded("android_dlopen_ext", reinterpret_cast<void*>(hooked_android_dlopen_ext), &d2, nullptr, true);
     if (d1) orig_dlopen.store(reinterpret_cast<Fn_dlopen>(d1), std::memory_order_release);
     if (d2) orig_android_dlopen_ext.store(reinterpret_cast<Fn_android_dlopen_ext>(d2), std::memory_order_release);
+
+    // Lightweight background watcher: catches app .so libs loaded later via System.loadLibrary (libnativeloader)
+    // Strictly scans appLibsOnly — ZERO touch on /system, /vendor, /apex, HWUI, Binder, or GPU drivers!
+    std::thread([]() {
+        for (int i = 0; i < 60; ++i) {
+            usleep(i < 20 ? 350000 : 1500000);
+            installAudioHooks();
+        }
+    }).detach();
 }
 
 // -----------------------------------------------------------------------------
