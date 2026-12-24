@@ -1,6 +1,7 @@
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 #include <algorithm>
+#include <android/dlext.h>
 #include <android/log.h>
 #include <atomic>
 #include <cerrno>
@@ -1469,7 +1470,7 @@ void installAudioHooksLocked() {
     if (!orig_dlopen.load(std::memory_order_acquire))
         orig_dlopen.store(&dlopen, std::memory_order_release);
     if (!orig_android_dlopen_ext.load(std::memory_order_acquire))
-        orig_android_dlopen_ext.store(&android_dlopen_ext, std::memory_order_release);
+        orig_android_dlopen_ext.store(reinterpret_cast<Fn_android_dlopen_ext>(&android_dlopen_ext), std::memory_order_release);
 
     void* dummyRead = reinterpret_cast<void*>(orig_AAudio_read.load(std::memory_order_acquire));
     void* dummyCb = reinterpret_cast<void*>(orig_AAudioBuilder_setDataCallback.load(std::memory_order_acquire));
@@ -1497,15 +1498,12 @@ void installAudioHooksLocked() {
     }
     if (hasLoaderDlopen) {
         idxDlopen = static_cast<int>(entries.size());
-        entries.push_back({"dlopen", reinterpret_cast<void*>(reinterpret_cast<Fn_dlopen>(&dlopen)), &dummyDlopen, 0});
+        entries.push_back({"dlopen", reinterpret_cast<void*>(hooked_dlopen), &dummyDlopen, 0});
     }
     if (hasLoaderExt) {
         idxExt = static_cast<int>(entries.size());
-        entries.push_back({"android_dlopen_ext", reinterpret_cast<void*>(reinterpret_cast<Fn_android_dlopen_ext>(&android_dlopen_ext)), &dummyDlopenExt, 0});
+        entries.push_back({"android_dlopen_ext", reinterpret_cast<void*>(hooked_android_dlopen_ext), &dummyDlopenExt, 0});
     }
-
-    if (idxDlopen >= 0) entries[idxDlopen].newFunc = reinterpret_cast<void*>(hooked_dlopen);
-    if (idxExt >= 0) entries[idxExt].newFunc = reinterpret_cast<void*>(hooked_android_dlopen_ext);
 
     // Single dl_iterate_phdr pass for all symbols!
     int total = vf_plt::hookSymbolsAllLoaded(entries.data(), entries.size(), nullptr, true);

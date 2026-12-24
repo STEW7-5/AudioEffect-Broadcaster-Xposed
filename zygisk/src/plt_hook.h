@@ -16,8 +16,8 @@ struct HookEntry {
  *
  * When [appLibsOnly] is true, uses a strict app-path allowlist
  * (/data/app/, /data/user/, /data/user_de/, /data/data/, /mnt/expand/)
- * while rejecting bare basenames, memfd:, /data/adb/, /system/*, /vendor/*,
- * /apex/*, Trichrome/WebView, and runtime/GPU/hooker libs so loader hooks
+ * while rejecting bare basenames, memfd:, /data/adb/, /system/, /vendor/,
+ * /apex/, Trichrome/WebView, and runtime/GPU/hooker libs so loader hooks
  * NEVER interfere with system linker namespaces, HWUI, Binder, or GPU drivers.
  *
  * Returns total number of GOT/PLT entries patched.
