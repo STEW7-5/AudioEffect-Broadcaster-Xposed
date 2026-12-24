@@ -46,10 +46,10 @@ class ExampleUnitTest {
         assertEquals(VoiceConfig.CONFIG_VERSION, buf.getInt(4))
         assertEquals(VoiceConfig.FLAG_ZERO_LEAK or VoiceConfig.FLAG_VOCAL_POLISH, buf.getInt(8))
         assertEquals(VoicePreset.FEMALE.id, buf.getInt(12))
-        assertEquals(8.3f, buf.getFloat(20), 1e-6f)
+        assertEquals(12.1f, buf.getFloat(20), 1e-6f)
         assertEquals(0.20f, buf.getFloat(128), 1e-6f)
-        assertEquals(0.80f, buf.getFloat(132), 1e-6f)
-        assertEquals(0.88f, buf.getFloat(136), 1e-6f)
+        assertEquals(0.78f, buf.getFloat(132), 1e-6f)
+        assertEquals(0.86f, buf.getFloat(136), 1e-6f)
         assertEquals(0.80f, buf.getFloat(140), 1e-6f)
         assertEquals(VoiceConfig.computeFnv1a(defaultPkt, 144), buf.getInt(144))
 
@@ -96,7 +96,9 @@ class ExampleUnitTest {
         val overflowJson = """{"pitchSemitones": 1e300}"""
         val recovered = VoiceConfig.fromJson(overflowJson)
         assertTrue(VoiceConfig.isValidPacket(recovered.toPacketBytes()))
-        assertEquals(8.3f, recovered.pitchSemitones, 1e-6f)
+        assertEquals(12.1f, recovered.pitchSemitones, 1e-6f)
+        assertEquals(17.5f, VoiceConfig().withPreset(VoicePreset.CHIPMUNK).pitchSemitones, 1e-6f)
+        assertEquals(20.5f, VoiceConfig().withPreset(VoicePreset.HELIUM).pitchSemitones, 1e-6f)
     }
 
     @Test

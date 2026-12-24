@@ -282,26 +282,31 @@ class KotlinDspEngine {
         val maxCeil = (sr * 0.45f).coerceAtMost(15500f)
         val minCeil = (sr * 0.30f).coerceAtMost(6200f)
         val ceiling = clampFinite(maxCeil - hiss * (maxCeil - minCeil), 2800f, sr * 0.45f)
-        val totalSemi = clampFinite(config.pitchSemitones + lift * 3.5f, -12f, 12f)
+        val totalSemi = clampFinite(config.pitchSemitones + lift * 3.5f, -24f, 24f)
         val pitchRatio = 2f.pow(totalSemi / 12f)
         val preLpHz = clampFinite((sr * 0.46f) / pitchRatio.coerceAtLeast(1f), 2400f, sr * 0.44f)
         val sibFreq = (sr * 0.32f).coerceAtMost(6200f)
         val eqFreqs = floatArrayOf(60f, 250f, 1000f, 3500f, 8000f)
         val eqQs = floatArrayOf(0.8f, 1.0f, 1.0f, 1.0f, 0.8f)
 
+        val fm = clampFinite(config.formantShift + lift * 0.20f, -1f, 1f)
+        var rumbleHz = 85f + lift * 30f
+        if (totalSemi > 8f) {
+            rumbleHz += clampFinite((totalSemi - 8f) * 14f, 0f, 180f)
+        }
+
         for (s in chStates) {
-            s.rumbleHp.setHighPass(sr, 85f + lift * 30f, 0.707f)
+            s.rumbleHp.setHighPass(sr, clampFinite(rumbleHz, 80f, 320f), 0.707f)
             s.prePitchLp.setLowPass(sr, preLpHz, 0.707f)
             s.deRaspCut.setPeaking(sr, 2100f, 1.6f, -rasp * 3.0f)
             s.deRaspDetect.setBandPass(sr, 2200f, 1.6f)
             s.deEssDetect.setBandPass(sr, sibFreq, 2.0f)
             s.hissNotch9k.setPeaking(sr, 9400f, 2.2f, -hiss * 12.0f)
             s.hissLowPass.setLowPass(sr, ceiling, 0.72f)
-            s.warmthShelf.setPeaking(sr, 260f, 0.85f, lift * 1.8f)
+            s.warmthShelf.setPeaking(sr, 280f, 0.85f, lift * 1.4f)
 
-            val fm = clampFinite(config.formantShift + lift * 0.20f, -1f, 1f)
-            s.formantLow.setPeaking(sr, 360f, 0.85f, -fm * 5.0f)
-            s.formantHigh.setPeaking(sr, (sr * 0.36f).coerceAtMost(2900f), 1.0f, fm * 3.8f)
+            s.formantLow.setPeaking(sr, 340f, 0.80f, -fm * 8.5f)
+            s.formantHigh.setPeaking(sr, (sr * 0.36f).coerceAtMost(2750f), 0.95f, fm * 5.6f)
 
             val lo = clampFinite(config.bandpassLowHz, 60f, 3000f)
             val hi = clampFinite(config.bandpassHighHz, lo + 200f, sr * 0.45f)
@@ -392,14 +397,15 @@ class KotlinDspEngine {
             x *= s.gateGain
         }
 
-        // 3. Smooth 3-head cubic-interpolated 40ms Hann pitch shifter + latency-aligned dry
+        // 3. Smooth 3-head cubic-interpolated Hann pitch shifter (2 FULL OCTAVES: -24..+24 st!)
         var alignedDry = safeIn
         val totalSemi = clampFinite(
             config.pitchSemitones + clampFinite(config.softLiftAmount, 0f, 1f) * 3.5f,
-            -12f, 12f
+            -24f, 24f
         )
         if (abs(totalSemi) > 0.04f) {
-            val grainLen = ((sampleRate * 40) / 1000).coerceIn(160, s.pitchBuf.size - 8).toFloat()
+            val grainMs = if (totalSemi >= 15f) 30 else 42
+            val grainLen = ((sampleRate * grainMs) / 1000).coerceIn(160, s.pitchBuf.size - 8).toFloat()
             val ratio = 2f.pow(totalSemi / 12f)
             val step = (1f - ratio) / grainLen
 
@@ -422,7 +428,8 @@ class KotlinDspEngine {
             val y1 = readCubic(s.pitchBuf, s.pitchWriteIdx - (ph1 * grainLen + 4f))
             val y2 = readCubic(s.pitchBuf, s.pitchWriteIdx - (ph2 * grainLen + 4f))
             val y3 = readCubic(s.pitchBuf, s.pitchWriteIdx - (ph3 * grainLen + 4f))
-            x = (y1 * w1 + y2 * w2 + y3 * w3) * 0.6666667f
+            // 0.88 makeup compensates RMS loss of incoherent 3-head Hann summation
+            x = (y1 * w1 + y2 * w2 + y3 * w3) * 0.88f
 
             s.pitchPhase += step
             if (s.pitchPhase >= 1f) s.pitchPhase -= 1f

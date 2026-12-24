@@ -466,7 +466,7 @@ void maybeReloadLiveConfigFallback() {
     if (g_sharedCfg != nullptr) return;
     uint64_t now = monotonicMs();
     uint64_t prev = g_lastCheckMs.load(std::memory_order_relaxed);
-    if (now - prev < 300ull) return;
+    if (now - prev < 150ull) return;
     if (!g_lastCheckMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) return;
 
     std::unique_lock<std::mutex> lock(g_liveReloadMutex, std::try_to_lock);
@@ -1690,10 +1690,15 @@ int recvFdWithByte(int sockFd, uint8_t& tagOut) {
     msg.msg_control = cmsgBuf;
     msg.msg_controllen = sizeof(cmsgBuf);
     ssize_t n = -1;
+    errno = 0;
     do {
         n = recvmsg(sockFd, &msg, MSG_CMSG_CLOEXEC);
     } while (n < 0 && errno == EINTR);
-    if (n != 1 || (msg.msg_flags & MSG_CTRUNC) != 0) return -1;
+    if (n != 1 || (msg.msg_flags & MSG_CTRUNC) != 0) {
+        LOGW("recvFdWithByte hdr: n=%zd flags=0x%x clen=%zu errno=%d",
+             n, msg.msg_flags, static_cast<size_t>(msg.msg_controllen), errno);
+        return -1;
+    }
 
     int foundFd = -1;
     for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -1706,6 +1711,10 @@ int recvFdWithByte(int sockFd, uint8_t& tagOut) {
                 else close(fds[i]);
             }
         }
+    }
+    if (foundFd < 0) {
+        LOGW("recvFdWithByte no SCM_RIGHTS: tag=%u flags=0x%x clen=%zu",
+             tagOut, msg.msg_flags, static_cast<size_t>(msg.msg_controllen));
     }
     return foundFd;
 }
@@ -2008,7 +2017,7 @@ public:
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
         if (!isTargeted_) return;
         const VoiceConfigPacket cfg = readActiveConfig();
-        LOGI("VoiceForge pure-Zygisk v3.3.1 active in %s (enabled=%d zeroLeak=%d liveMemfd=%d)",
+        LOGI("VoiceForge pure-Zygisk v3.4.0 active in %s (enabled=%d zeroLeak=%d liveMemfd=%d)",
              g_packageName.c_str(),
              (cfg.flags & kFlagEnabled) ? 1 : 0,
              (cfg.flags & kFlagZeroLeak) ? 1 : 0,

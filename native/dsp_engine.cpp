@@ -294,7 +294,7 @@ void VoiceDspEngine::updateFilters() {
 
     // Anti-alias pre-pitch low-pass when shifting up on narrow/wideband streams (e.g. 16kHz Meet)
     const float totalSemi = clampf(
-        config_.pitchSemitones + liftAmt * 3.5f, -12.0f, 12.0f
+        config_.pitchSemitones + liftAmt * 3.5f, -24.0f, 24.0f
     );
     const float pitchRatio = std::pow(2.0f, totalSemi / 12.0f);
     const float preLpHz = clampf((sr * 0.46f) / std::max(1.0f, pitchRatio), 2400.0f, sr * 0.44f);
@@ -302,8 +302,15 @@ void VoiceDspEngine::updateFilters() {
     // De-Esser band center (narrower Q=2.0 avoids fighting boosted 3.5kHz presence)
     const float sibFreqHz = std::min(6200.0f, sr * 0.32f);
 
+    // Stronger chest-bass HPF when shifting strongly upward (removes lingering male rumble!)
+    const float fmRaw = clampf(config_.formantShift + liftAmt * 0.20f, -1.0f, 1.0f);
+    float rumbleHz = 85.0f + liftAmt * 30.0f;
+    if (totalSemi > 8.0f) {
+        rumbleHz += clampf((totalSemi - 8.0f) * 14.0f, 0.0f, 180.0f);
+    }
+
     for (auto& s : chState_) {
-        s.rumbleHp.setHighPass(sr, 85.0f + liftAmt * 30.0f, 0.707f);
+        s.rumbleHp.setHighPass(sr, clampf(rumbleHz, 80.0f, 320.0f), 0.707f);
         s.prePitchLp.setLowPass(sr, preLpHz, 0.707f);
 
         // Softer static dip (-3.0 dB max) so dynamic ducking tames spikes without hollowing speech
@@ -315,7 +322,7 @@ void VoiceDspEngine::updateFilters() {
         s.hissLowPass.setLowPass(sr, ceilingHz, 0.72f);
 
         // Gentle warmth body compensation when Soft Lift raises voice
-        s.warmthShelf.setPeaking(sr, 260.0f, 0.85f, liftAmt * 1.8f);
+        s.warmthShelf.setPeaking(sr, 280.0f, 0.85f, liftAmt * 1.4f);
 
         // 5-band parametric EQ (clamped safely below Nyquist at 16kHz)
         s.eq[0].setLowShelf(sr, kEqFreqs[0], config_.eqBandsDb[0]);
@@ -324,10 +331,9 @@ void VoiceDspEngine::updateFilters() {
         }
         s.eq[4].setHighShelf(sr, std::min(kEqFreqs[4], sr * 0.38f), config_.eqBandsDb[4]);
 
-        // Formant tilt shelves (balanced so presence does not clip transients)
-        float fm = clampf(config_.formantShift + liftAmt * 0.20f, -1.0f, 1.0f);
-        s.formantLow.setPeaking(sr, 360.0f, 0.85f, -fm * 5.0f);
-        s.formantHigh.setPeaking(sr, std::min(2900.0f, sr * 0.36f), 1.0f, fm * 3.8f);
+        // Stronger vocal-tract formant tilt so female/chipmunk timbre transforms unmistakably
+        s.formantLow.setPeaking(sr, 340.0f, 0.80f, -fmRaw * 8.5f);
+        s.formantHigh.setPeaking(sr, std::min(2750.0f, sr * 0.36f), 0.95f, fmRaw * 5.6f);
 
         // Bandpass for Radio / Telephone / Megaphone
         float lo = clampf(config_.bandpassLowHz, 60.0f, 3000.0f);
@@ -378,17 +384,18 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         x *= s.gateGain;
     }
 
-    // 4. Smooth 3-Head Cubic-Interpolated Hann Pitch Shifter (Pitch + Gentle Soft Lift)
-    //    Fixed 40ms grain removes hard 4.5st click and keeps VoIP/Meet latency low!
+    // 4. Smooth 3-Head Cubic-Interpolated Hann Pitch Shifter (2 FULL OCTAVES: -24..+24 st!)
     alignedDryOut = in;
     const float totalSemitones = clampf(
         config_.pitchSemitones + clampf(config_.softLiftAmount, 0.0f, 1.0f) * 3.5f,
-        -12.0f, 12.0f
+        -24.0f, 24.0f
     );
     if (std::fabs(totalSemitones) > 0.04f && !s.pitchBuf.empty()) {
         const int bufSize = static_cast<int>(s.pitchBuf.size());
+        // Smooth 42ms grain for natural female; snappy 30ms grain for cartoon Chipmunk/Helium!
+        const int grainMs = (totalSemitones >= 15.0f) ? 30 : 42;
         const float grainLen = static_cast<float>(
-            std::min(bufSize - 8, std::max(160, (sampleRate_ * 40) / 1000))
+            std::min(bufSize - 8, std::max(160, (sampleRate_ * grainMs) / 1000))
         );
         const float pitchRatio = std::pow(2.0f, totalSemitones / 12.0f);
         const float phaseStep = (1.0f - pitchRatio) / grainLen;
@@ -417,7 +424,8 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         float y2 = readCubic(s.pitchBuf, static_cast<float>(s.pitchWriteIdx) - (ph2 * grainLen + 4.0f));
         float y3 = readCubic(s.pitchBuf, static_cast<float>(s.pitchWriteIdx) - (ph3 * grainLen + 4.0f));
 
-        x = (y1 * w1 + y2 * w2 + y3 * w3) * 0.6666667f;
+        // 0.88 makeup compensates RMS loss of incoherent 3-head Hann summation
+        x = (y1 * w1 + y2 * w2 + y3 * w3) * 0.88f;
 
         s.pitchPhase += phaseStep;
         if (s.pitchPhase >= 1.0f) s.pitchPhase -= 1.0f;
@@ -773,34 +781,34 @@ void VoiceDspEngine::applyPreset(VoiceConfigPacket& p, PresetId preset) {
             p.gainDb = 1.4f;
             break;
         case PresetId::BRIGHT_CLEAN:
-            // أنثوي دافئ (~190 Hz / +7.7 st) — ناعم وهادئ ومناسب جداً للمكالمات
-            p.pitchSemitones = 7.2f;
-            p.softLiftAmount = 0.14f; // +0.5st -> +7.7st total
-            p.formantShift = 0.58f;
-            p.eqBandsDb[0] = -5.5f;
-            p.eqBandsDb[1] = -2.0f;
-            p.eqBandsDb[2] = 1.0f;
-            p.eqBandsDb[3] = 1.8f;
-            p.eqBandsDb[4] = -4.5f;
-            p.deRaspAmount = 0.78f;
-            p.deEssAmount = 0.85f;
+            // أنثوي دافئ (~228 Hz / +10.9 st) — أنثوي ناعم وواضح جداً للمكالمات
+            p.pitchSemitones = 10.4f;
+            p.softLiftAmount = 0.14f; // +0.5st -> +10.9st total (~228Hz)
+            p.formantShift = 0.72f;
+            p.eqBandsDb[0] = -7.5f;
+            p.eqBandsDb[1] = -4.2f;
+            p.eqBandsDb[2] = 0.8f;
+            p.eqBandsDb[3] = 2.8f;
+            p.eqBandsDb[4] = -3.8f;
+            p.deRaspAmount = 0.76f;
+            p.deEssAmount = 0.84f;
             p.hissCutAmount = 0.76f;
-            p.gainDb = 1.2f;
+            p.gainDb = 2.6f;
             break;
         case PresetId::FEMALE:
-            // أنثوي طبيعي (~204 Hz / +9.0 st) — معاير خصيصاً على بصمة صوتك 121.5Hz
-            p.pitchSemitones = 8.3f;
-            p.softLiftAmount = 0.20f; // +0.7st -> +9.0st total (~204Hz)
-            p.formantShift = 0.68f;
-            p.eqBandsDb[0] = -6.5f;
-            p.eqBandsDb[1] = -2.6f;
+            // أنثوي طبيعي (~254 Hz / +12.8 st) — تحول واضح ومقنع من صوت رجل 121.5Hz!
+            p.pitchSemitones = 12.1f;
+            p.softLiftAmount = 0.20f; // +0.7st -> +12.8st total (~254Hz)
+            p.formantShift = 0.85f;
+            p.eqBandsDb[0] = -9.0f;
+            p.eqBandsDb[1] = -5.5f;
             p.eqBandsDb[2] = 0.8f;
-            p.eqBandsDb[3] = 2.0f;
-            p.eqBandsDb[4] = -5.0f;
-            p.deRaspAmount = 0.80f;
-            p.deEssAmount = 0.88f;
+            p.eqBandsDb[3] = 3.2f;
+            p.eqBandsDb[4] = -3.8f;
+            p.deRaspAmount = 0.78f;
+            p.deEssAmount = 0.86f;
             p.hissCutAmount = 0.80f;
-            p.gainDb = 1.2f;
+            p.gainDb = 3.2f;
             break;
         case PresetId::BROADCAST:
             // إذاعي دافئ (~110 Hz / -1.7 st)
@@ -845,28 +853,32 @@ void VoiceDspEngine::applyPreset(VoiceConfigPacket& p, PresetId preset) {
             p.gainDb = 1.6f;
             break;
         case PresetId::CHIPMUNK:
-            p.pitchSemitones = 11.2f;
-            p.formantShift = 0.80f;
-            p.eqBandsDb[0] = -6.0f;
-            p.eqBandsDb[1] = -3.5f;
-            p.eqBandsDb[3] = 3.0f;
-            p.eqBandsDb[4] = -4.5f;
-            p.deRaspAmount = 0.72f;
-            p.deEssAmount = 0.82f;
-            p.hissCutAmount = 0.78f;
-            p.gainDb = 2.0f;
+            // سنجاب كرتوني مضحك حقيقي (~334 Hz / +17.5 st!)
+            p.pitchSemitones = 17.5f;
+            p.formantShift = 0.96f;
+            p.eqBandsDb[0] = -10.0f;
+            p.eqBandsDb[1] = -6.5f;
+            p.eqBandsDb[2] = 1.5f;
+            p.eqBandsDb[3] = 3.8f;
+            p.eqBandsDb[4] = -2.5f;
+            p.deRaspAmount = 0.60f;
+            p.deEssAmount = 0.75f;
+            p.hissCutAmount = 0.68f;
+            p.gainDb = 4.0f;
             break;
         case PresetId::HELIUM:
-            p.pitchSemitones = 12.0f;
-            p.formantShift = 0.90f;
-            p.eqBandsDb[0] = -7.0f;
-            p.eqBandsDb[1] = -4.0f;
-            p.eqBandsDb[3] = 3.4f;
-            p.eqBandsDb[4] = -4.5f;
-            p.deRaspAmount = 0.70f;
-            p.deEssAmount = 0.84f;
-            p.hissCutAmount = 0.78f;
-            p.gainDb = 2.2f;
+            // هيليوم بالون مضحك جداً (~398 Hz / +20.5 st!)
+            p.pitchSemitones = 20.5f;
+            p.formantShift = 1.0f;
+            p.eqBandsDb[0] = -11.5f;
+            p.eqBandsDb[1] = -7.5f;
+            p.eqBandsDb[2] = 1.8f;
+            p.eqBandsDb[3] = 4.2f;
+            p.eqBandsDb[4] = -2.0f;
+            p.deRaspAmount = 0.55f;
+            p.deEssAmount = 0.72f;
+            p.hissCutAmount = 0.65f;
+            p.gainDb = 4.5f;
             break;
         case PresetId::ROBOT:
             p.pitchSemitones = -1.0f;

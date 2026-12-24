@@ -16,10 +16,10 @@ data class VoiceConfig(
     val preset: VoicePreset = VoicePreset.FEMALE,
     val sequence: Int = 1,
 
-    // Calibrated specifically to user's raw voice fingerprint (F0=121.5Hz, 9.4kHz hiss peak)
-    val pitchSemitones: Float = 8.3f,
-    val formantShift: Float = 0.68f,
-    val eqBandsDb: List<Float> = listOf(-6.5f, -2.6f, 0.8f, 2.0f, -5.0f),
+    // Calibrated for real 121.5Hz male -> unmistakable natural female (~254Hz)
+    val pitchSemitones: Float = 12.1f,
+    val formantShift: Float = 0.85f,
+    val eqBandsDb: List<Float> = listOf(-9.0f, -5.5f, 0.8f, 3.2f, -3.8f),
 
     val robotFreqHz: Float = 0f,
     val robotMix: Float = 0f,
@@ -46,13 +46,13 @@ data class VoiceConfig(
     val subOctaveMix: Float = 0f,
 
     val noiseGateDb: Float = -80f,
-    val gainDb: Float = 1.2f,
+    val gainDb: Float = 3.2f,
     val wetMix: Float = 1f,
 
     // Dedicated Natural Lift & Anti-Rasp / Anti-Hiss Polish System
-    val softLiftAmount: Float = 0.20f, // +0.7st -> total +9.0st (~204Hz natural female)
-    val deRaspAmount: Float = 0.80f,
-    val deEssAmount: Float = 0.88f,
+    val softLiftAmount: Float = 0.20f, // +0.7st -> total +12.8st (~254Hz natural female)
+    val deRaspAmount: Float = 0.78f,
+    val deEssAmount: Float = 0.86f,
     val hissCutAmount: Float = 0.80f,  // cuts dominant 9.4kHz hiss peak smoothly
 ) {
     fun flags(): Int {
@@ -221,24 +221,24 @@ data class VoiceConfig(
                 gainDb = 1.4f
             )
             VoicePreset.BRIGHT_CLEAN -> base.copy(
-                pitchSemitones = 7.2f,
+                pitchSemitones = 10.4f,
                 softLiftAmount = 0.14f,
-                formantShift = 0.58f,
-                eqBandsDb = listOf(-5.5f, -2.0f, 1.0f, 1.8f, -4.5f),
-                deRaspAmount = 0.78f,
-                deEssAmount = 0.85f,
+                formantShift = 0.72f,
+                eqBandsDb = listOf(-7.5f, -4.2f, 0.8f, 2.8f, -3.8f),
+                deRaspAmount = 0.76f,
+                deEssAmount = 0.84f,
                 hissCutAmount = 0.76f,
-                gainDb = 1.2f
+                gainDb = 2.6f
             )
             VoicePreset.FEMALE -> base.copy(
-                pitchSemitones = 8.3f,
+                pitchSemitones = 12.1f,
                 softLiftAmount = 0.20f,
-                formantShift = 0.68f,
-                eqBandsDb = listOf(-6.5f, -2.6f, 0.8f, 2.0f, -5.0f),
-                deRaspAmount = 0.80f,
-                deEssAmount = 0.88f,
+                formantShift = 0.85f,
+                eqBandsDb = listOf(-9.0f, -5.5f, 0.8f, 3.2f, -3.8f),
+                deRaspAmount = 0.78f,
+                deEssAmount = 0.86f,
                 hissCutAmount = 0.80f,
-                gainDb = 1.2f
+                gainDb = 3.2f
             )
             VoicePreset.BROADCAST -> base.copy(
                 pitchSemitones = -1.7f,
@@ -269,22 +269,22 @@ data class VoiceConfig(
                 gainDb = 1.6f
             )
             VoicePreset.CHIPMUNK -> base.copy(
-                pitchSemitones = 11.2f,
-                formantShift = 0.80f,
-                eqBandsDb = listOf(-6.0f, -3.5f, 0f, 3.0f, -4.5f),
-                deRaspAmount = 0.72f,
-                deEssAmount = 0.82f,
-                hissCutAmount = 0.78f,
-                gainDb = 2.0f
+                pitchSemitones = 17.5f,
+                formantShift = 0.96f,
+                eqBandsDb = listOf(-10.0f, -6.5f, 1.5f, 3.8f, -2.5f),
+                deRaspAmount = 0.60f,
+                deEssAmount = 0.75f,
+                hissCutAmount = 0.68f,
+                gainDb = 4.0f
             )
             VoicePreset.HELIUM -> base.copy(
-                pitchSemitones = 12.0f,
-                formantShift = 0.90f,
-                eqBandsDb = listOf(-7.0f, -4.0f, 0f, 3.4f, -4.5f),
-                deRaspAmount = 0.70f,
-                deEssAmount = 0.84f,
-                hissCutAmount = 0.78f,
-                gainDb = 2.2f
+                pitchSemitones = 20.5f,
+                formantShift = 1.0f,
+                eqBandsDb = listOf(-11.5f, -7.5f, 1.8f, 4.2f, -2.0f),
+                deRaspAmount = 0.55f,
+                deEssAmount = 0.72f,
+                hissCutAmount = 0.65f,
+                gainDb = 4.5f
             )
             VoicePreset.ROBOT -> base.copy(
                 pitchSemitones = -1f,
@@ -512,8 +512,8 @@ data class VoiceConfig(
                     vocalPolishEnabled = obj.optBoolean("vocalPolishEnabled", true),
                     preset = VoicePreset.fromId(obj.optInt("preset", VoicePreset.FEMALE.id)),
                     sequence = obj.optInt("sequence", 1),
-                    pitchSemitones = obj.optDouble("pitchSemitones", 8.3).toFloat(),
-                    formantShift = obj.optDouble("formantShift", 0.68).toFloat(),
+                    pitchSemitones = obj.optDouble("pitchSemitones", 12.1).toFloat(),
+                    formantShift = obj.optDouble("formantShift", 0.85).toFloat(),
                     eqBandsDb = eq,
                     robotFreqHz = obj.optDouble("robotFreqHz", 0.0).toFloat(),
                     robotMix = obj.optDouble("robotMix", 0.0).toFloat(),
@@ -533,11 +533,11 @@ data class VoiceConfig(
                     whisperMix = obj.optDouble("whisperMix", 0.0).toFloat(),
                     subOctaveMix = obj.optDouble("subOctaveMix", 0.0).toFloat(),
                     noiseGateDb = obj.optDouble("noiseGateDb", -80.0).toFloat(),
-                    gainDb = obj.optDouble("gainDb", 1.2).toFloat(),
+                    gainDb = obj.optDouble("gainDb", 3.2).toFloat(),
                     wetMix = obj.optDouble("wetMix", 1.0).toFloat(),
                     softLiftAmount = obj.optDouble("softLiftAmount", 0.20).toFloat(),
-                    deRaspAmount = obj.optDouble("deRaspAmount", 0.80).toFloat(),
-                    deEssAmount = obj.optDouble("deEssAmount", 0.88).toFloat(),
+                    deRaspAmount = obj.optDouble("deRaspAmount", 0.78).toFloat(),
+                    deEssAmount = obj.optDouble("deEssAmount", 0.86).toFloat(),
                     hissCutAmount = obj.optDouble("hissCutAmount", 0.80).toFloat()
                 )
                 if (isValidPacket(parsed.toPacketBytes())) parsed else VoiceConfig()

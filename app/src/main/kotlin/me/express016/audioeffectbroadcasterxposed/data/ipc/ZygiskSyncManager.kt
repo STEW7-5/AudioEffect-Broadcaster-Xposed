@@ -34,9 +34,10 @@ object ZygiskSyncManager {
         allAppsMic: Boolean
     ): Boolean = synchronized(rootSyncLock) {
         val b64 = Base64.encodeToString(config.toPacketBytes(), Base64.NO_WRAP)
+        val validTargets = targets.filter { pkgRegex.matches(it) }.sorted()
         val targetsContent = buildString {
             if (allAppsMic) appendLine("*")
-            targets.filter { pkgRegex.matches(it) }.sorted().forEach { appendLine(it) }
+            validTargets.forEach { appendLine(it) }
         }
         val targetsB64 = Base64.encodeToString(
             targetsContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP
@@ -51,6 +52,20 @@ object ZygiskSyncManager {
             append("chown 0:0 '${ZYGISK_TARGETS_TXT}.tmp' && chmod 600 '${ZYGISK_TARGETS_TXT}.tmp' && ")
             append("mv -f '${ZYGISK_TARGETS_TXT}.tmp' '$ZYGISK_TARGETS_TXT'")
             append(" || (rm -f '${ZYGISK_CONFIG_BIN}.tmp' '${ZYGISK_TARGETS_TXT}.tmp'; exit 1)")
+            // Also fan out 148-byte vf_live.bin into each targeted app's private cache dir
+            // (owned by app UID, chmod 600, restorecon) so live in-call toggling ALWAYS works
+            // even on ZygiskNext builds where SCM_RIGHTS memfd passing is unavailable!
+            validTargets.forEach { pkg ->
+                append("; if [ -d '/data/user/0/$pkg/cache' ]; then ")
+                append("UID_GID=\$(stat -c '%u:%g' '/data/user/0/$pkg/cache' 2>/dev/null); ")
+                append("if [ -n \"\$UID_GID\" ]; then ")
+                append("cp -f '$ZYGISK_CONFIG_BIN' '/data/user/0/$pkg/cache/vf_live.bin.tmp' 2>/dev/null && ")
+                append("chown \"\$UID_GID\" '/data/user/0/$pkg/cache/vf_live.bin.tmp' 2>/dev/null && ")
+                append("chmod 600 '/data/user/0/$pkg/cache/vf_live.bin.tmp' 2>/dev/null && ")
+                append("mv -f '/data/user/0/$pkg/cache/vf_live.bin.tmp' '/data/user/0/$pkg/cache/vf_live.bin' 2>/dev/null && ")
+                append("restorecon '/data/user/0/$pkg/cache/vf_live.bin' >/dev/null 2>&1 || rm -f '/data/user/0/$pkg/cache/vf_live.bin.tmp'; ")
+                append("fi; fi")
+            }
         }
 
         return runSu(cmd) != null

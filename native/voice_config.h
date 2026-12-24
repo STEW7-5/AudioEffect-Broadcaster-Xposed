@@ -49,7 +49,7 @@ struct VoiceConfigPacket {
     uint32_t presetId;         // PresetId (16)
     uint32_t sequence;         // Incremented on each save (20)
 
-    float pitchSemitones;      // -12.0 .. +12.0 (24)
+    float pitchSemitones;      // -24.0 .. +24.0 (24)
     float formantShift;        // -1.0 .. +1.0 (28)
     float eqBandsDb[5];        // 60Hz, 250Hz, 1kHz, 3.5kHz, 8kHz (48)
 
@@ -132,14 +132,14 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.flags = kFlagZeroLeak | kFlagVocalPolish;
     p.presetId = static_cast<uint32_t>(PresetId::FEMALE);
     p.sequence = 1;
-    // Calibrated specifically for F0 median = 121.5Hz, heavy 180-650Hz body, 9.4kHz hiss peak
-    p.pitchSemitones = 8.3f;
-    p.formantShift = 0.68f;
-    p.eqBandsDb[0] = -6.5f;
-    p.eqBandsDb[1] = -2.6f;
+    // Calibrated for real 121.5Hz male -> unmistakable natural female (~255Hz)!
+    p.pitchSemitones = 12.1f;
+    p.formantShift = 0.85f;
+    p.eqBandsDb[0] = -9.0f;
+    p.eqBandsDb[1] = -5.5f;
     p.eqBandsDb[2] = 0.8f;
-    p.eqBandsDb[3] = 2.0f;
-    p.eqBandsDb[4] = -5.0f;
+    p.eqBandsDb[3] = 3.2f;
+    p.eqBandsDb[4] = -3.8f;
     p.robotFreqHz = 0.0f;
     p.robotMix = 0.0f;
     p.echoDelayMs = 0.0f;
@@ -158,11 +158,11 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.whisperMix = 0.0f;
     p.subOctaveMix = 0.0f;
     p.noiseGateDb = -80.0f;
-    p.gainDb = 1.2f;
+    p.gainDb = 3.2f;
     p.wetMix = 1.0f;
-    p.softLiftAmount = 0.20f; // +0.7st -> total +9.0st (~204Hz natural female!)
-    p.deRaspAmount = 0.80f;
-    p.deEssAmount = 0.88f;
+    p.softLiftAmount = 0.20f; // +0.7st -> total +12.8st (~254Hz natural female!)
+    p.deRaspAmount = 0.78f;
+    p.deEssAmount = 0.86f;
     p.hissCutAmount = 0.80f;  // cuts dominant 9.4kHz hiss peak smoothly
     p.checksum = computeConfigChecksum(p);
     return p;

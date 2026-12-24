@@ -561,7 +561,7 @@ private fun CompactHeroDeck(
                         text = when {
                             config.muteMic -> "التطبيقات المستهدفة تستقبل صمتاً الآن"
                             config.enabled -> config.preset.shortDesc
-                            else -> "فعّل المفتاح لبدء تعديل الصوت"
+                            else -> "متوقف في التطبيقات — فعّل المفتاح ليعمل في واتساب وميت"
                         },
                         color = VfTextSecondary,
                         fontSize = 12.sp,
@@ -870,7 +870,7 @@ private fun ToneAndPitchCard(
                     modifier = Modifier.clickable { onReset() }
                 )
             }
-            StudioSlider("ارتفاع الصوت الأساسي", "${formatSigned(config.pitchSemitones)} درجة", config.pitchSemitones, -12f..12f, VfCyan, onPitchChange)
+            StudioSlider("ارتفاع الصوت الأساسي", "${formatSigned(config.pitchSemitones)} درجة", config.pitchSemitones, -24f..24f, VfCyan, onPitchChange)
             StudioSlider("طابع الصوت (دافئ ← ناعم)", "${formatSigned(config.formantShift * 100f)}%", config.formantShift, -1f..1f, VfViolet, onFormantChange)
             StudioSlider("مستوى الصوت الخارج", "${formatSigned(config.gainDb)} dB", config.gainDb, -12f..12f, VfEmerald, onGainChange)
         }
