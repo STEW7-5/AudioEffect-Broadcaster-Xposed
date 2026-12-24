@@ -75,6 +75,7 @@ inline float softLimit(float x) {
 void BiquadState::setPeaking(float sampleRate, float freq, float q, float gainDb) {
     freq = clampf(freq, 20.0f, sampleRate * 0.45f);
     q = clampf(q, 0.1f, 12.0f);
+    gainDb = clampf(gainDb, -24.0f, 24.0f);
     float a = std::pow(10.0f, gainDb / 40.0f);
     float w0 = kTwoPi * freq / sampleRate;
     float cosw = std::cos(w0);
@@ -91,6 +92,7 @@ void BiquadState::setPeaking(float sampleRate, float freq, float q, float gainDb
 
 void BiquadState::setLowShelf(float sampleRate, float freq, float gainDb) {
     freq = clampf(freq, 20.0f, sampleRate * 0.45f);
+    gainDb = clampf(gainDb, -24.0f, 24.0f);
     float a = std::pow(10.0f, gainDb / 40.0f);
     float w0 = kTwoPi * freq / sampleRate;
     float cosw = std::cos(w0);
@@ -109,6 +111,7 @@ void BiquadState::setLowShelf(float sampleRate, float freq, float gainDb) {
 
 void BiquadState::setHighShelf(float sampleRate, float freq, float gainDb) {
     freq = clampf(freq, 20.0f, sampleRate * 0.45f);
+    gainDb = clampf(gainDb, -24.0f, 24.0f);
     float a = std::pow(10.0f, gainDb / 40.0f);
     float w0 = kTwoPi * freq / sampleRate;
     float cosw = std::cos(w0);
@@ -175,9 +178,11 @@ void BiquadState::setBandPass(float sampleRate, float freq, float q) {
 
 void VoiceDspEngine::ChannelState::resetStates() {
     rumbleHp.reset();
+    prePitchLp.reset();
     deRaspDetect.reset();
     deRaspCut.reset();
     deEssDetect.reset();
+    hissNotch9k.reset();
     hissLowPass.reset();
     warmthShelf.reset();
     for (auto& b : eq) b.reset();
@@ -199,6 +204,7 @@ void VoiceDspEngine::ChannelState::resetStates() {
     holdSample = 0.0f;
     holdCounter = 0;
     env = 0.0f;
+    pitchEnv = 0.0f;
     postEnv = 0.0f;
     raspEnv = 0.0f;
     sibEnv = 0.0f;
@@ -281,22 +287,31 @@ void VoiceDspEngine::updateFilters() {
     const float hissAmt = clampf(config_.hissCutAmount, 0.0f, 1.0f);
     const float liftAmt = clampf(config_.softLiftAmount, 0.0f, 1.0f);
 
-    // Nyquist-safe hiss ceiling so Hiss Cut works identically on 16kHz (Meet/WebRTC) & 48kHz
+    // Nyquist-safe hiss ceiling preserving 2.5-5kHz air; paired with 9.4kHz notch on >=24kHz
     const float maxCeilHz = std::min(15500.0f, sr * 0.45f);
-    const float minCeilHz = std::min(5200.0f, sr * 0.30f);
+    const float minCeilHz = std::min(6200.0f, sr * 0.30f);
     const float ceilingHz = clampf(maxCeilHz - hissAmt * (maxCeilHz - minCeilHz), 2800.0f, sr * 0.45f);
 
-    // Lower De-Esser band center on narrowband/wideband (16kHz) WebRTC streams
+    // Anti-alias pre-pitch low-pass when shifting up on narrow/wideband streams (e.g. 16kHz Meet)
+    const float totalSemi = clampf(
+        config_.pitchSemitones + liftAmt * 3.5f, -12.0f, 12.0f
+    );
+    const float pitchRatio = std::pow(2.0f, totalSemi / 12.0f);
+    const float preLpHz = clampf((sr * 0.46f) / std::max(1.0f, pitchRatio), 2400.0f, sr * 0.44f);
+
+    // De-Esser band center (narrower Q=2.0 avoids fighting boosted 3.5kHz presence)
     const float sibFreqHz = std::min(6200.0f, sr * 0.32f);
 
     for (auto& s : chState_) {
         s.rumbleHp.setHighPass(sr, 85.0f + liftAmt * 30.0f, 0.707f);
+        s.prePitchLp.setLowPass(sr, preLpHz, 0.707f);
 
         // Softer static dip (-3.0 dB max) so dynamic ducking tames spikes without hollowing speech
         s.deRaspCut.setPeaking(sr, 2100.0f, 1.6f, -raspAmt * 3.0f);
         s.deRaspDetect.setBandPass(sr, 2200.0f, 1.6f);
 
-        s.deEssDetect.setBandPass(sr, sibFreqHz, 1.2f);
+        s.deEssDetect.setBandPass(sr, sibFreqHz, 2.0f);
+        s.hissNotch9k.setPeaking(sr, 9400.0f, 2.2f, -hissAmt * 12.0f);
         s.hissLowPass.setLowPass(sr, ceilingHz, 0.72f);
 
         // Gentle warmth body compensation when Soft Lift raises voice
@@ -309,10 +324,10 @@ void VoiceDspEngine::updateFilters() {
         }
         s.eq[4].setHighShelf(sr, std::min(kEqFreqs[4], sr * 0.38f), config_.eqBandsDb[4]);
 
-        // Formant tilt shelves
+        // Formant tilt shelves (balanced so presence does not clip transients)
         float fm = clampf(config_.formantShift + liftAmt * 0.20f, -1.0f, 1.0f);
-        s.formantLow.setPeaking(sr, 360.0f, 0.85f, -fm * 6.5f);
-        s.formantHigh.setPeaking(sr, std::min(2900.0f, sr * 0.36f), 1.0f, fm * 5.2f);
+        s.formantLow.setPeaking(sr, 360.0f, 0.85f, -fm * 5.0f);
+        s.formantHigh.setPeaking(sr, std::min(2900.0f, sr * 0.36f), 1.0f, fm * 3.8f);
 
         // Bandpass for Radio / Telephone / Megaphone
         float lo = clampf(config_.bandpassLowHz, 60.0f, 3000.0f);
@@ -347,6 +362,7 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
     // 2. Pre-FX envelope (for noise gate)
     float absIn = std::fabs(x);
     s.env += ((absIn > s.env) ? envAtk_ : envRel_) * (absIn - s.env);
+    if (s.env < 1e-18f) s.env = 0.0f;
 
     // 3. Per-channel Noise Gate
     if (config_.noiseGateDb > -79.5f) {
@@ -371,10 +387,15 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         const float pitchRatio = std::pow(2.0f, totalSemitones / 12.0f);
         const float phaseStep = (1.0f - pitchRatio) / grainLen;
 
+        // Prevent aliasing fold-down on wideband (16kHz) upward pitch shifts
+        if (sampleRate_ <= 24000 && pitchRatio > 1.05f) {
+            x = s.prePitchLp.process(x);
+        }
+
         s.pitchBuf[s.pitchWriteIdx] = x;
 
-        // Time-align dry path with shifter's center latency to prevent comb-filtering on wetMix < 1
-        alignedDryOut = readLinear(s.pitchBuf, static_cast<float>(s.pitchWriteIdx) - grainLen * 0.5f);
+        // Time-align dry path with shifter's center latency (+4 cubic offset) to prevent comb-filtering
+        alignedDryOut = readLinear(s.pitchBuf, static_cast<float>(s.pitchWriteIdx) - (grainLen * 0.5f + 4.0f));
 
         float ph1 = s.pitchPhase;
         float ph2 = ph1 + (1.0f / 3.0f);
@@ -398,9 +419,10 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         if (++s.pitchWriteIdx >= bufSize) s.pitchWriteIdx = 0;
     }
 
-    // Post-pitch envelope (aligned with delayed speech for Sub-Octave, Whisper, De-Rasp & De-Esser)
-    float absPost = std::fabs(x);
-    s.postEnv += ((absPost > s.postEnv) ? envAtk_ : envRel_) * (absPost - s.postEnv);
+    // Post-pitch envelope (strictly for Sub-Octave & Whisper — separate from De-Rasp/De-Esser!)
+    float absPitch = std::fabs(x);
+    s.pitchEnv += ((absPitch > s.pitchEnv) ? envAtk_ : envRel_) * (absPitch - s.pitchEnv);
+    if (s.pitchEnv < 1e-18f) s.pitchEnv = 0.0f;
 
     // 5. Sub-octave synth blend (with hysteresis so silence noise doesn't flip sign)
     if ((config_.flags & kFlagSubOctave) != 0 && config_.subOctaveMix > 0.01f) {
@@ -408,15 +430,16 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
             s.subOctaveSign = -s.subOctaveSign;
         }
         s.lastSample = x;
-        float subRaw = s.subOctaveSign * s.postEnv * 1.4f;
+        float subRaw = s.subOctaveSign * s.pitchEnv * 1.4f;
         s.subOctaveLp += subLpAlpha_ * (subRaw - s.subOctaveLp);
+        if (std::fabs(s.subOctaveLp) < 1e-18f) s.subOctaveLp = 0.0f;
         float mix = clampf(config_.subOctaveMix, 0.0f, 1.0f);
         x = x * (1.0f - mix * 0.4f) + s.subOctaveLp * mix;
     }
 
     // 6. Whisper breath carrier
     if ((config_.flags & kFlagWhisper) != 0 && config_.whisperMix > 0.01f) {
-        float breath = s.whisperHp.process(nextNoise()) * (s.postEnv * 4.5f);
+        float breath = s.whisperHp.process(nextNoise()) * (s.pitchEnv * 4.5f);
         float mix = clampf(config_.whisperMix, 0.0f, 1.0f);
         x = x * (1.0f - mix) + breath * mix;
     }
@@ -482,6 +505,7 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
     // Update aligned broadband envelope entering De-Rasp & De-Esser
     float absDyn = std::fabs(x);
     s.postEnv += ((absDyn > s.postEnv) ? envAtk_ : envRel_) * (absDyn - s.postEnv);
+    if (s.postEnv < 1e-18f) s.postEnv = 0.0f;
 
     // 14. Phase-aligned DE-RASP (فلترة النبحة والخشونة الحلقية ~2.1-2.2kHz)
     const float deRaspAmt = clampf(config_.deRaspAmount, 0.0f, 1.0f);
@@ -490,7 +514,8 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         float raspBand = s.deRaspDetect.process(x); // phase-aligned with x!
         float absRasp = std::fabs(raspBand);
         s.raspEnv += ((absRasp > s.raspEnv) ? raspAtk_ : raspRel_) * (absRasp - s.raspEnv);
-        float ratio = (s.postEnv > 0.008f) ? (s.raspEnv / s.postEnv) : 0.0f;
+        if (s.raspEnv < 1e-18f) s.raspEnv = 0.0f;
+        float ratio = s.raspEnv / (s.postEnv + 0.008f);
         float targetGain = 1.0f;
         if (ratio > 0.28f) {
             targetGain = clampf(1.0f - (ratio - 0.28f) * deRaspAmt * 1.5f, 0.45f, 1.0f);
@@ -500,22 +525,27 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
     }
 
     // 15. Phase-aligned Dynamic DE-ESSER / ANTI-HISS (فلتر الشخيخ والصفير "س/ش/خ")
+    // Skip at <=20kHz where hissLowPass already cleans >5.2kHz without fighting speech presence
     const float deEssAmt = clampf(config_.deEssAmount, 0.0f, 1.0f);
-    if (deEssAmt > 0.02f && (config_.flags & kFlagWhisper) == 0) {
+    if (deEssAmt > 0.02f && sampleRate_ > 20000 && (config_.flags & kFlagWhisper) == 0) {
         float sibBand = s.deEssDetect.process(x);
         float absSib = std::fabs(sibBand);
         s.sibEnv += ((absSib > s.sibEnv) ? sibAtk_ : sibRel_) * (absSib - s.sibEnv);
-        float ratio = (s.postEnv > 0.005f) ? (s.sibEnv / s.postEnv) : 0.0f;
+        if (s.sibEnv < 1e-18f) s.sibEnv = 0.0f;
+        float ratio = s.sibEnv / (s.postEnv + 0.005f);
         float targetGain = 1.0f;
-        if (ratio > 0.20f) {
-            targetGain = clampf(1.0f - (ratio - 0.20f) * deEssAmt * 2.0f, 0.22f, 1.0f);
+        if (ratio > 0.28f) {
+            targetGain = clampf(1.0f - (ratio - 0.28f) * deEssAmt * 1.8f, 0.25f, 1.0f);
         }
         s.deEssGain += ((targetGain < s.deEssGain) ? deEssAtk_ : deEssRel_) * (targetGain - s.deEssGain);
         x -= sibBand * (1.0f - s.deEssGain);
     }
 
-    // 16. Anti-fizz / hiss low-pass ceiling (Nyquist-scaled!)
+    // 16. Anti-fizz / hiss notch (9.4kHz calibrated peak) + low-pass ceiling (Nyquist-scaled!)
     if (config_.hissCutAmount > 0.03f && (config_.flags & kFlagWhisper) == 0) {
+        if (sampleRate_ >= 24000) {
+            x = s.hissNotch9k.process(x);
+        }
         x = s.hissLowPass.process(x);
     }
 
@@ -735,14 +765,14 @@ void VoiceDspEngine::applyPreset(VoiceConfigPacket& p, PresetId preset) {
             p.softLiftAmount = 0.14f; // +0.5st -> +7.7st total
             p.formantShift = 0.58f;
             p.eqBandsDb[0] = -5.5f;
-            p.eqBandsDb[1] = -3.2f;
+            p.eqBandsDb[1] = -2.0f;
             p.eqBandsDb[2] = 1.0f;
-            p.eqBandsDb[3] = 3.2f;
+            p.eqBandsDb[3] = 1.8f;
             p.eqBandsDb[4] = -4.5f;
             p.deRaspAmount = 0.78f;
             p.deEssAmount = 0.85f;
             p.hissCutAmount = 0.76f;
-            p.gainDb = 2.0f;
+            p.gainDb = 1.2f;
             break;
         case PresetId::FEMALE:
             // أنثوي طبيعي (~204 Hz / +9.0 st) — معاير خصيصاً على بصمة صوتك 121.5Hz
@@ -750,14 +780,14 @@ void VoiceDspEngine::applyPreset(VoiceConfigPacket& p, PresetId preset) {
             p.softLiftAmount = 0.20f; // +0.7st -> +9.0st total (~204Hz)
             p.formantShift = 0.68f;
             p.eqBandsDb[0] = -6.5f;
-            p.eqBandsDb[1] = -4.0f;
+            p.eqBandsDb[1] = -2.6f;
             p.eqBandsDb[2] = 0.8f;
-            p.eqBandsDb[3] = 3.6f;
+            p.eqBandsDb[3] = 2.0f;
             p.eqBandsDb[4] = -5.0f;
             p.deRaspAmount = 0.80f;
             p.deEssAmount = 0.88f;
             p.hissCutAmount = 0.80f;
-            p.gainDb = 2.2f;
+            p.gainDb = 1.2f;
             break;
         case PresetId::BROADCAST:
             // إذاعي دافئ (~110 Hz / -1.7 st)

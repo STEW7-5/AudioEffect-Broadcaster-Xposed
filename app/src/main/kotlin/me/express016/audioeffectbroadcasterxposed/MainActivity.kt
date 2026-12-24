@@ -11,6 +11,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.annotation.Keep
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import me.express016.audioeffectbroadcasterxposed.data.local.AppSettingsManagerImpl
 import me.express016.audioeffectbroadcasterxposed.di.HomeVMFactory
 import me.express016.audioeffectbroadcasterxposed.ui.screens.home.HomeScreen
@@ -36,7 +39,9 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AudioEffectBroadcasterTheme {
-                HomeScreen(viewModel = viewModel, isModuleActive = ::isModuleActive)
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    HomeScreen(viewModel = viewModel, isModuleActive = ::isModuleActive)
+                }
             }
         }
     }

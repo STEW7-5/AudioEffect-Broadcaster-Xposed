@@ -59,8 +59,8 @@ struct VoiceConfigPacket {
     float echoFeedback;        // 0.0 .. 0.78 (64)
     float echoMix;             // 0.0 .. 1.0 (68)
 
-    float chorusDepthMs;       // 0 = off, 1..15 ms (72)
-    float chorusRateHz;        // 0.1 .. 8.0 Hz (76)
+    float chorusDepthMs;       // 0 = off, 0.5..18 ms (72)
+    float chorusRateHz;        // 0.1 .. 12.0 Hz (76)
     float chorusMix;           // 0.0 .. 1.0 (80)
 
     float tremoloRateHz;       // 0 = off, 1..30 Hz (84)
@@ -70,14 +70,14 @@ struct VoiceConfigPacket {
     float bitcrushBits;        // 16 = off, 3..16 bits (96)
     float bitcrushDownsample;  // 1 = off, 1..16 factor (100)
 
-    float bandpassLowHz;       // 80..2000 Hz (104)
+    float bandpassLowHz;       // 60..3000 Hz (104)
     float bandpassHighHz;      // 1000..12000 Hz (108)
 
     float whisperMix;          // 0.0 .. 1.0 (112)
     float subOctaveMix;        // 0.0 .. 1.0 (116)
 
     float noiseGateDb;         // -80..0 dB (120)
-    float gainDb;              // -12..+18 dB (124)
+    float gainDb;              // -18..+18 dB (124)
     float wetMix;              // 0.0 .. 1.0 (128)
 
     float softLiftAmount;      // 0.0 .. 1.0 (132)
@@ -135,9 +135,9 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.pitchSemitones = 8.3f;
     p.formantShift = 0.68f;
     p.eqBandsDb[0] = -6.5f;
-    p.eqBandsDb[1] = -4.0f;
+    p.eqBandsDb[1] = -2.6f;
     p.eqBandsDb[2] = 0.8f;
-    p.eqBandsDb[3] = 3.6f;
+    p.eqBandsDb[3] = 2.0f;
     p.eqBandsDb[4] = -5.0f;
     p.robotFreqHz = 0.0f;
     p.robotMix = 0.0f;
@@ -157,7 +157,7 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.whisperMix = 0.0f;
     p.subOctaveMix = 0.0f;
     p.noiseGateDb = -80.0f;
-    p.gainDb = 2.2f;
+    p.gainDb = 1.2f;
     p.wetMix = 1.0f;
     p.softLiftAmount = 0.20f; // +0.7st -> total +9.0st (~204Hz natural female!)
     p.deRaspAmount = 0.80f;

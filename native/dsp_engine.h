@@ -59,9 +59,11 @@ private:
     struct ChannelState {
         // Vocal polish front-end & anti-rasp / anti-hiss stages
         BiquadState rumbleHp;
+        BiquadState prePitchLp;
         BiquadState deRaspDetect;
         BiquadState deRaspCut;
         BiquadState deEssDetect;
+        BiquadState hissNotch9k;
         BiquadState hissLowPass;
         BiquadState warmthShelf;
 
@@ -92,8 +94,9 @@ private:
         int holdCounter = 0;
 
         // Per-channel envelopes & dynamics (prevents stereo crosstalk!)
-        float env = 0.0f;      // pre-pitch (for noise gate)
-        float postEnv = 0.0f;  // post-pitch/EQ (aligned with De-Rasp / De-Esser / Sub-Octave)
+        float env = 0.0f;       // pre-pitch (for noise gate)
+        float pitchEnv = 0.0f;  // post-pitch (for Sub-Octave / Whisper)
+        float postEnv = 0.0f;   // post-EQ (aligned with De-Rasp / De-Esser)
         float raspEnv = 0.0f;
         float sibEnv = 0.0f;
         float gateGain = 1.0f;

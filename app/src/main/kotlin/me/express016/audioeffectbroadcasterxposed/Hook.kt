@@ -8,8 +8,6 @@ import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.XSharedPreferences
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import me.express016.audioeffectbroadcasterxposed.hooks.HookConfigClient
-import me.express016.audioeffectbroadcasterxposed.hooks.hookAudioRecord
 import me.express016.audioeffectbroadcasterxposed.hooks.hookAudioTrack
 import me.express016.audioeffectbroadcasterxposed.hooks.hookExoPlayerImpl
 import me.express016.audioeffectbroadcasterxposed.model.ExecutionMode
@@ -26,14 +24,16 @@ class Hook @Keep constructor() : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         when (lpparam.packageName) {
             BuildConfig.APPLICATION_ID -> {
-                val appClazz =
-                    lpparam.classLoader.loadClass("${BuildConfig.APPLICATION_ID}.MainActivity")
-
-                XposedHelpers.findAndHookMethod(
-                    appClazz, "isModuleActive", XC_MethodReplacement.returnConstant(true)
-                )
-
-                Log.d(TAG, "Hooked self module status check")
+                try {
+                    val appClazz =
+                        lpparam.classLoader.loadClass("${BuildConfig.APPLICATION_ID}.MainActivity")
+                    XposedHelpers.findAndHookMethod(
+                        appClazz, "isModuleActive", XC_MethodReplacement.returnConstant(true)
+                    )
+                    Log.d(TAG, "Hooked self module status check")
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed hooking self status check: ${t.message}")
+                }
             }
 
             else -> {

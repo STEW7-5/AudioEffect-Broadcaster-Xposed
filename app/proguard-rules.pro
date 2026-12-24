@@ -15,12 +15,6 @@
     public *;
 }
 
-# Keep exported ContentProvider
--keep class me.express016.audioeffectbroadcasterxposed.data.ipc.ConfigProvider {
-    public <init>();
-    public *;
-}
-
 # Strip verbose/debug logs in release but retain warnings/errors for diagnostics
 -assumenosideeffects class android.util.Log {
     public static int v(...);

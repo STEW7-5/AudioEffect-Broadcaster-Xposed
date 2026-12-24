@@ -71,10 +71,10 @@ object ZygiskSyncManager {
 
         val cmd = buildString {
             append("mkdir -p '$ZYGISK_DATA_DIR' && chmod 700 '$ZYGISK_DATA_DIR' && ")
-            append("echo '$b64' | base64 -d > '${ZYGISK_CONFIG_BIN}.tmp' && ")
+            append("printf '%s' '$b64' | base64 -d > '${ZYGISK_CONFIG_BIN}.tmp' && ")
             append("chmod 600 '${ZYGISK_CONFIG_BIN}.tmp' && ")
             append("mv -f '${ZYGISK_CONFIG_BIN}.tmp' '$ZYGISK_CONFIG_BIN' && ")
-            append("echo '$targetsB64' | base64 -d > '${ZYGISK_TARGETS_TXT}.tmp' && ")
+            append("printf '%s' '$targetsB64' | base64 -d > '${ZYGISK_TARGETS_TXT}.tmp' && ")
             append("chmod 600 '${ZYGISK_TARGETS_TXT}.tmp' && ")
             append("mv -f '${ZYGISK_TARGETS_TXT}.tmp' '$ZYGISK_TARGETS_TXT'")
             append(" || (rm -f '${ZYGISK_CONFIG_BIN}.tmp' '${ZYGISK_TARGETS_TXT}.tmp'; exit 1)")
@@ -84,17 +84,17 @@ object ZygiskSyncManager {
     }
 
     fun checkStatus(): ZygiskStatus {
-        val rootTest = runSu("id -u")
-        val hasRoot = rootTest?.trim() == "0"
-        if (!hasRoot) {
+        val out = runSu("if [ \"$(id -u)\" = \"0\" ]; then echo __VF_ROOT__; if [ -f '$ZYGISK_MODULE_PROP' ]; then cat '$ZYGISK_MODULE_PROP'; fi; fi")
+            ?: return ZygiskStatus(hasRoot = false, moduleInstalled = false, moduleVersion = "يتطلب Root")
+        val lines = out.lineSequence().toList()
+        if (lines.firstOrNull()?.trim() != "__VF_ROOT__") {
             return ZygiskStatus(hasRoot = false, moduleInstalled = false, moduleVersion = "يتطلب Root")
         }
-        val prop = runSu("test -f '$ZYGISK_MODULE_PROP' && cat '$ZYGISK_MODULE_PROP'") ?: ""
-        if (prop.isBlank()) {
+        val versionLine = lines.firstOrNull { it.startsWith("version=") }
+        if (versionLine == null) {
             return ZygiskStatus(hasRoot = true, moduleInstalled = false, moduleVersion = "غير مثبت")
         }
-        val versionLine = prop.lineSequence().firstOrNull { it.startsWith("version=") }
-        val version = versionLine?.substringAfter("=")?.trim().orEmpty().ifBlank { "مثبت" }
+        val version = versionLine.substringAfter("=").trim().ifBlank { "مثبت" }
         return ZygiskStatus(
             hasRoot = true,
             moduleInstalled = true,

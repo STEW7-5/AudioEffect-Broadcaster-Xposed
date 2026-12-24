@@ -13,7 +13,18 @@ import me.express016.audioeffectbroadcasterxposed.Utils.broadcastAudioEffectActi
 import me.express016.audioeffectbroadcasterxposed.model.ExecutionMode
 import me.express016.audioeffectbroadcasterxposed.toHook
 
-private val mainHandler = Handler(Looper.getMainLooper())
+private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+private val pendingRunnables = java.util.concurrent.ConcurrentHashMap<Int, Runnable>()
+
+private fun scheduleBroadcast(sessionId: Int, action: String, delay: Long) {
+    pendingRunnables.remove(sessionId)?.let { mainHandler.removeCallbacks(it) }
+    val r = Runnable {
+        pendingRunnables.remove(sessionId)
+        broadcastAudioEffectAction(sessionId, action)
+    }
+    pendingRunnables[sessionId] = r
+    mainHandler.postDelayed(r, delay)
+}
 
 fun hookAudioTrack(
     lpparam: XC_LoadPackage.LoadPackageParam,
@@ -31,17 +42,19 @@ fun hookAudioTrack(
                 val sessionId = try { track.audioSessionId } catch (_: Throwable) { 0 }
                 if (sessionId <= 0) return@toHook null
                 val stateOk = try {
-                    track.playState == AudioTrack.PLAYSTATE_PLAYING ||
-                        (executionMode == ExecutionMode.PRE_HOOK && track.playState != AudioTrack.PLAYSTATE_PLAYING)
+                    if (executionMode == ExecutionMode.PRE_HOOK) {
+                        track.state == AudioTrack.STATE_INITIALIZED
+                    } else {
+                        track.playState == AudioTrack.PLAYSTATE_PLAYING
+                    }
                 } catch (_: Throwable) { false }
 
                 if (stateOk) {
-                    mainHandler.postDelayed({
-                        broadcastAudioEffectAction(
-                            sessionId,
-                            AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION
-                        )
-                    }, delay)
+                    scheduleBroadcast(
+                        sessionId,
+                        AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION,
+                        delay
+                    )
                 }
             })
 
@@ -51,12 +64,11 @@ fun hookAudioTrack(
                     val track = param?.thisObject as? AudioTrack ?: return@toHook param?.result
                     val sessionId = try { track.audioSessionId } catch (_: Throwable) { 0 }
                     if (sessionId > 0) {
-                        mainHandler.postDelayed({
-                            broadcastAudioEffectAction(
-                                sessionId,
-                                AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION
-                            )
-                        }, delay)
+                        scheduleBroadcast(
+                            sessionId,
+                            AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION,
+                            delay
+                        )
                     }
                     return@toHook param?.result
                 })
@@ -68,12 +80,11 @@ fun hookAudioTrack(
                 val track = param.thisObject as? AudioTrack ?: return
                 val sessionId = try { track.audioSessionId } catch (_: Throwable) { 0 }
                 if (sessionId > 0) {
-                    mainHandler.postDelayed({
-                        broadcastAudioEffectAction(
-                            sessionId,
-                            AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION
-                        )
-                    }, delay)
+                    scheduleBroadcast(
+                        sessionId,
+                        AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION,
+                        delay
+                    )
                 }
             }
         })

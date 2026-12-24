@@ -11,7 +11,8 @@ import me.express016.audioeffectbroadcasterxposed.Utils.broadcastAudioEffectActi
 import me.express016.audioeffectbroadcasterxposed.model.ExecutionMode
 import me.express016.audioeffectbroadcasterxposed.toHook
 
-private val exoHandler = Handler(Looper.getMainLooper())
+private val exoHandler by lazy { Handler(Looper.getMainLooper()) }
+private val exoPending = java.util.concurrent.ConcurrentHashMap<Int, Runnable>()
 
 fun hookExoPlayerImpl(
     lpparam: XC_LoadPackage.LoadPackageParam,
@@ -42,9 +43,13 @@ fun hookExoPlayerImpl(
                 }
                 if (audioSessionId <= 0) return@toHook null
 
-                exoHandler.postDelayed({
+                exoPending.remove(audioSessionId)?.let { exoHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    exoPending.remove(audioSessionId)
                     broadcastAudioEffectAction(audioSessionId, action)
-                }, delay)
+                }
+                exoPending[audioSessionId] = r
+                exoHandler.postDelayed(r, delay)
             })
 
         return true

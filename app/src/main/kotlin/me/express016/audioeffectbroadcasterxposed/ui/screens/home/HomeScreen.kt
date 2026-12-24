@@ -138,22 +138,7 @@ fun HomeScreen(
     var showEqAndFx by remember { mutableStateOf(false) }
     var micPermissionDenied by remember { mutableStateOf(false) }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) viewModel.stopPreview()
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(previewError) {
-        previewError?.let {
-            viewModel.showInfoMessage(it)
-            viewModel.clearPreviewError()
-        }
-    }
-
+    val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
     val micPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -166,8 +151,32 @@ fun HomeScreen(
         }
     }
 
-    val lsposedActive = isModuleActive()
+    var showHeadsetConfirm by remember { mutableStateOf(false) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) viewModel.stopPreview()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) micPermissionDenied = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(previewError) {
+        previewError?.let {
+            viewModel.showInfoMessage(it)
+            viewModel.clearPreviewError()
+        }
+    }
+
+    @Suppress("UNUSED_EXPRESSION")
+    settingsLoaded
     Scaffold(
         containerColor = VfVoid,
         bottomBar = {
@@ -195,7 +204,6 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 TopHeaderBar(
-                    lsposedActive = lsposedActive,
                     zygiskStatus = zygiskStatus,
                     zeroLeak = config.zeroLeak,
                     onSyncClick = { viewModel.refreshZygiskStatus() }
@@ -263,10 +271,14 @@ fun HomeScreen(
                         val granted = ContextCompat.checkSelfPermission(
                             context, Manifest.permission.RECORD_AUDIO
                         ) == PackageManager.PERMISSION_GRANTED
-                        if (granted || isPreviewRunning) {
-                            viewModel.togglePreview()
-                        } else {
+                        if (isPreviewRunning) {
+                            viewModel.stopPreview()
+                        } else if (!granted) {
                             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else if (!viewModel.hasHeadsetConnected()) {
+                            showHeadsetConfirm = true
+                        } else {
+                            viewModel.startPreviewConfirmed()
                         }
                     }
                 )
@@ -330,11 +342,19 @@ fun HomeScreen(
 
                     StudioTab.APPS -> {
                         item {
+                            val count = micTargetApps.size
+                            val targetSubtitle = when {
+                                allAppsMic -> "مفعّل على كل تطبيقات الجهاز"
+                                count == 0 -> "لم يُختر أي تطبيق بعد (اضغط للاختيار)"
+                                count == 1 -> "مفعّل على تطبيق واحد"
+                                count == 2 -> "مفعّل على تطبيقين"
+                                count in 3..10 -> "مفعّل على $count تطبيقات"
+                                else -> "مفعّل على $count تطبيقاً"
+                            }
                             SimpleActionCard(
                                 title = "تطبيقات الميكروفون",
-                                subtitle = if (allAppsMic) "مفعّل على كل التطبيقات"
-                                else "مفعّل على ${micTargetApps.size} تطبيقات (Meet، WhatsApp...)",
-                                badge = if (allAppsMic) "الكل" else "${micTargetApps.size}",
+                                subtitle = targetSubtitle,
+                                badge = if (allAppsMic) "الكل" else "$count",
                                 accent = VfViolet,
                                 iconRes = R.drawable.outline_android_24,
                                 onClick = { viewModel.openSheet(SheetType.MIC_TARGET_APPS) }
@@ -343,13 +363,12 @@ fun HomeScreen(
                         item {
                             SafetyProtectionCard(
                                 config = config,
-                                onToggleZeroLeak = { viewModel.toggleZeroLeak() },
-                                onToggleBlockMr = { viewModel.toggleBlockMediaRecorder() }
+                                onToggleZeroLeak = { viewModel.toggleZeroLeak() }
                             )
                         }
                         item {
                             Text(
-                                text = "أدوات مشغّل الصوت (EQ)",
+                                text = "بث مشغّل الصوت لـ EQ (اختياري عبر LSPosed)",
                                 color = VfTextSecondary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -385,6 +404,39 @@ fun HomeScreen(
             }
         }
 
+        if (showHeadsetConfirm) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showHeadsetConfirm = false },
+                containerColor = VfSurface,
+                title = {
+                    Text("لا توجد سماعة متصلة", color = VfTextPrimary, fontWeight = FontWeight.Bold)
+                },
+                text = {
+                    Text(
+                        "تشغيل التجربة على السماعة الخارجية قد يسبب صفيراً أو صدى عالياً. يُنصح بتوصيل سماعة أذن أو المتابعة بصوت منخفض.",
+                        color = VfTextSecondary,
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showHeadsetConfirm = false
+                            viewModel.startPreviewConfirmed()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = VfCyan, contentColor = VfVoid)
+                    ) {
+                        Text("متابعة التجربة", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { showHeadsetConfirm = false }) {
+                        Text("إلغاء", color = VfTextSecondary)
+                    }
+                }
+            )
+        }
+
         if (viewModel.currentSheet != SheetType.NONE) {
             val modalSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ModalBottomSheet(
@@ -406,7 +458,6 @@ fun HomeScreen(
 
 @Composable
 private fun TopHeaderBar(
-    lsposedActive: Boolean,
     zygiskStatus: ZygiskStatus,
     zeroLeak: Boolean,
     onSyncClick: () -> Unit
@@ -434,7 +485,7 @@ private fun TopHeaderBar(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MiniDotStatus("Zygisk", zygiskStatus.moduleInstalled, VfViolet)
-                MiniDotStatus("مزامنة حيّة", zygiskStatus.lastSyncOk || zygiskStatus.moduleInstalled, VfEmerald)
+                MiniDotStatus("مزامنة حيّة", zygiskStatus.lastSyncOk, VfEmerald)
                 MiniDotStatus("الحماية", zeroLeak, VfCyan)
             }
         }
@@ -522,8 +573,11 @@ private fun CompactHeroDeck(
                         maxLines = 1
                     )
                     Text(
-                        text = if (config.enabled) config.preset.shortDesc
-                        else "فعّل المفتاح لبدء تعديل الصوت",
+                        text = when {
+                            config.muteMic -> "جميع التطبيقات تستقبل صمتاً الآن"
+                            config.enabled -> config.preset.shortDesc
+                            else -> "فعّل المفتاح لبدء تعديل الصوت"
+                        },
                         color = VfTextSecondary,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -707,7 +761,10 @@ private fun SpaciousPresetsGrid(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    modifier = Modifier.weight(1f).padding(end = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     Box(
                                         modifier = Modifier
                                             .size(8.dp)
@@ -815,7 +872,7 @@ private fun ToneAndPitchCard(
             ) {
                 Text("النبرة والوضوح", color = VfTextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
-                    text = "إرجاع الموصى به",
+                    text = "إرجاع (أنثوي طبيعي)",
                     color = VfCyan,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -850,9 +907,9 @@ private fun CollapsibleEqAndFxCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("المعادل والمؤثرات الإضافية", color = VfTextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Text("توزيع الترددات • صدى • روبوت • ضوضاء", color = VfTextMuted, fontSize = 11.sp)
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text("المعادل والمؤثرات الإضافية", color = VfTextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("توزيع الترددات • صدى • روبوت • ضوضاء", color = VfTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Text(
                     text = if (expanded) "إخفاء" else "تعديل",
@@ -931,8 +988,7 @@ private fun SimpleActionCard(
 @Composable
 private fun SafetyProtectionCard(
     config: VoiceConfig,
-    onToggleZeroLeak: () -> Unit,
-    onToggleBlockMr: () -> Unit
+    onToggleZeroLeak: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -942,9 +998,12 @@ private fun SafetyProtectionCard(
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("الحماية ومنع تسريب الصوت", color = VfTextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            SimpleSwitchRow("كتم تلقائي عند أي خطأ", "يمنع وصول صوتك الأصلي إذا تعطلت المعالجة", config.zeroLeak, onToggleZeroLeak)
-            HorizontalDivider(color = VfBorder)
-            SimpleSwitchRow("حظر التسجيل المباشر الخام", "يمنع تجاوز مغير الصوت عبر MediaRecorder", config.blockMediaRecorder, onToggleBlockMr)
+            SimpleSwitchRow(
+                "كتم تلقائي عند أي خطأ",
+                "يمنع وصول صوتك الأصلي إذا تعطلت المعالجة أو كان الترميز غير مدعوم",
+                config.zeroLeak,
+                onToggleZeroLeak
+            )
         }
     }
 }

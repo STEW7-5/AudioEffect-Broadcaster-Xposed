@@ -52,20 +52,19 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
     val initialDelay by viewModel.delay.collectAsStateWithLifecycle()
     val initialExecutionModeOption by viewModel.executionMode.collectAsStateWithLifecycle()
 
-    var delayText by remember { mutableStateOf(initialDelay.toString()) }
-    var executionModeOption by remember { mutableStateOf(initialExecutionModeOption) }
+    var delayText by remember(initialDelay) { mutableStateOf(initialDelay.toString()) }
+    var executionModeOption by remember(initialExecutionModeOption) { mutableStateOf(initialExecutionModeOption) }
     var expanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .imePadding()
-            .navigationBarsPadding()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text(
-            text = "إعدادات الهوك المتقدمة",
+            text = "إعدادات ربط مشغّل الصوت",
             style = MaterialTheme.typography.titleLarge
         )
 
@@ -73,20 +72,20 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
 
         ExposedDropdownMenuBox(expanded, onExpandedChange = { expanded = !expanded }) {
             OutlinedTextField(
-                label = { Text("وضع التنفيذ (Execution Mode)") },
+                label = { Text("توقيت التنفيذ") },
                 supportingText = {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         HookInfoText(
-                            label = "POST_HOOK",
-                            description = "بعد تشغيل أو إيقاف الصوت."
+                            label = "بعد التشغيل (POST)",
+                            description = "يربط المعادل بعد بدء أو إيقاف الصوت."
                         )
                         HookInfoText(
-                            label = "PRE_HOOK",
-                            description = "قبل تشغيل أو إيقاف الصوت."
+                            label = "قبل التشغيل (PRE)",
+                            description = "يربط المعادل قبل بدء أو إيقاف الصوت."
                         )
                     }
                 },
-                value = executionModeOption.name,
+                value = if (executionModeOption == ExecutionMode.POST_HOOK) "بعد التشغيل (POST)" else "قبل التشغيل (PRE)",
                 onValueChange = {},
                 readOnly = true,
                 leadingIcon = {
@@ -110,7 +109,12 @@ fun MiscellaneousSheetContent(viewModel: HomeViewModel) {
             ) {
                 executionModeOptions.forEach { option ->
                     DropdownMenuItem(
-                        text = { Text(option.name, color = MaterialTheme.colorScheme.onSurface) },
+                        text = {
+                            Text(
+                                if (option == ExecutionMode.POST_HOOK) "بعد التشغيل (POST)" else "قبل التشغيل (PRE)",
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        },
                         onClick = {
                             executionModeOption = option
                             expanded = false

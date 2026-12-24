@@ -20,11 +20,17 @@ target_compile_options(voiceforge_dsp PRIVATE
     -fvisibility-inlines-hidden
 )
 
-# Mandatory 16 KB ELF page alignment + full RELRO for Android 15/16+ (API 35/36)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(voiceforge_dsp PRIVATE -mbranch-protection=standard)
+endif()
+
+# Mandatory 16 KB ELF page alignment + full RELRO + NX stack for Android 15/16+ (API 35/36)
 target_link_options(voiceforge_dsp PRIVATE
     -Wl,--exclude-libs,ALL
     -Wl,-z,max-page-size=16384
+    -Wl,-z,common-page-size=16384
     -Wl,-z,relro,-z,now
+    -Wl,-z,noexecstack
 )
 
 target_link_libraries(voiceforge_dsp

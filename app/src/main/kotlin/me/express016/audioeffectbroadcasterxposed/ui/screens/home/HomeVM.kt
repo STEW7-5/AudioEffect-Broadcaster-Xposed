@@ -54,7 +54,15 @@ class HomeViewModel(
     private val syncMessageState = MutableStateFlow<String?>(null)
     val syncMessage: StateFlow<String?> = syncMessageState.asStateFlow()
 
-    private val userModifiedDuringInit = AtomicBoolean(false)
+    private val checkedDirty = AtomicBoolean(false)
+    private val targetsDirty = AtomicBoolean(false)
+    private val allAppsDirty = AtomicBoolean(false)
+    private val delayDirty = AtomicBoolean(false)
+    private val modeDirty = AtomicBoolean(false)
+    private val voiceDirty = AtomicBoolean(false)
+
+    private val _settingsLoaded = MutableStateFlow(false)
+    val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
 
     private val previewEngine = VoicePreviewEngine()
     val isPreviewRunning: StateFlow<Boolean> = previewEngine.isRunning
@@ -76,14 +84,26 @@ class HomeViewModel(
             val loadedMode = settings.getExecutionMode()
             val loadedVoice = settings.getVoiceConfig()
 
-            if (!userModifiedDuringInit.get()) {
-                checkedAppsState.value = loadedChecked
-                micTargetAppsState.value = loadedTargets
-                allAppsMicState.value = loadedAll
-                delayState.value = loadedDelay
-                executionModeState.value = loadedMode
-                voiceConfigState.value = loadedVoice
+            if (!checkedDirty.get()) checkedAppsState.value = loadedChecked
+            if (!targetsDirty.get()) micTargetAppsState.value = loadedTargets
+            if (!allAppsDirty.get()) allAppsMicState.value = loadedAll
+            if (!delayDirty.get()) delayState.value = loadedDelay
+            if (!modeDirty.get()) executionModeState.value = loadedMode
+            if (!voiceDirty.get()) voiceConfigState.value = loadedVoice
+            _settingsLoaded.value = true
+
+            // Probe Zygisk/root immediately at startup so live sync works without manual Refresh!
+            val status = ZygiskSyncManager.checkStatus()
+            val ok = if (status.hasRoot) {
+                ZygiskSyncManager.syncToZygiskRoot(
+                    voiceConfigState.value,
+                    micTargetAppsState.value,
+                    allAppsMicState.value
+                )
+            } else {
+                false
             }
+            zygiskStatusState.value = status.copy(lastSyncOk = ok)
         }
     }
 
@@ -97,6 +117,11 @@ class HomeViewModel(
     }
 
     fun showInfoMessage(message: String) = showBanner(message)
+
+    fun hasHeadsetConnected(): Boolean {
+        val ctx = appContext ?: return true
+        return previewEngine.hasHeadsetConnected(ctx)
+    }
 
     fun refreshZygiskStatus() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -114,9 +139,10 @@ class HomeViewModel(
             appContext?.let { ZygiskSyncManager.broadcastLiveUpdate(it, voiceConfigState.value) }
             showBanner(
                 when {
-                    !status.hasRoot -> "تم التحديث لـ LSPosed فقط (لا يوجد Root)"
-                    ok -> "تمت مزامنة LSPosed + Zygisk بنجاح"
-                    else -> "تم تحديث LSPosed — تعذرت الكتابة لـ Zygisk"
+                    !status.hasRoot -> "يتطلب صلاحية Root للمزامنة مع وحدة Zygisk"
+                    !status.moduleInstalled -> "وحدة Zygisk غير مثبتة — ثبّتها وأعد التشغيل"
+                    ok -> "تمت مزامنة الإعدادات الحيّة مع Zygisk (${status.moduleVersion})"
+                    else -> "تعذرت الكتابة لمجلد Zygisk (/data/adb/voiceforge)"
                 }
             )
         }
@@ -179,7 +205,7 @@ class HomeViewModel(
         immediatePersist: Boolean = false,
         transform: (VoiceConfig) -> VoiceConfig
     ) {
-        userModifiedDuringInit.set(true)
+        voiceDirty.set(true)
         val next = voiceConfigState.updateAndGet(transform)
         previewEngine.updateConfig(next)
 
@@ -199,7 +225,7 @@ class HomeViewModel(
     }
 
     fun toggleMicApp(packageName: String) {
-        userModifiedDuringInit.set(true)
+        targetsDirty.set(true)
         val newSet = micTargetAppsState.updateAndGet { currentSet ->
             currentSet.toMutableSet().apply {
                 if (!add(packageName)) remove(packageName)
@@ -209,29 +235,31 @@ class HomeViewModel(
             settings.saveMicTargetApps(newSet)
             appContext?.let { ZygiskSyncManager.broadcastLiveUpdate(it, voiceConfigState.value) }
             if (zygiskStatusState.value.hasRoot) {
-                ZygiskSyncManager.syncToZygiskRoot(
+                val ok = ZygiskSyncManager.syncToZygiskRoot(
                     voiceConfigState.value, newSet, allAppsMicState.value
                 )
+                zygiskStatusState.update { it.copy(lastSyncOk = ok) }
             }
         }
     }
 
     fun toggleAllAppsMic() {
-        userModifiedDuringInit.set(true)
+        allAppsDirty.set(true)
         val next = allAppsMicState.updateAndGet { !it }
         viewModelScope.launch(Dispatchers.IO) {
             settings.saveAllAppsMicHook(next)
             appContext?.let { ZygiskSyncManager.broadcastLiveUpdate(it, voiceConfigState.value) }
             if (zygiskStatusState.value.hasRoot) {
-                ZygiskSyncManager.syncToZygiskRoot(
+                val ok = ZygiskSyncManager.syncToZygiskRoot(
                     voiceConfigState.value, micTargetAppsState.value, next
                 )
+                zygiskStatusState.update { it.copy(lastSyncOk = ok) }
             }
         }
     }
 
     fun toggleApp(packageName: String) {
-        userModifiedDuringInit.set(true)
+        checkedDirty.set(true)
         val newSet = checkedAppsState.updateAndGet { currentSet ->
             currentSet.toMutableSet().apply {
                 if (!add(packageName)) remove(packageName)
@@ -243,7 +271,7 @@ class HomeViewModel(
     }
 
     fun saveDelay(value: Long) {
-        userModifiedDuringInit.set(true)
+        delayDirty.set(true)
         delayState.value = value
         viewModelScope.launch(Dispatchers.IO) {
             settings.saveDelay(value)
@@ -251,11 +279,18 @@ class HomeViewModel(
     }
 
     fun saveExecutionMode(value: ExecutionMode) {
-        userModifiedDuringInit.set(true)
+        modeDirty.set(true)
         executionModeState.value = value
         viewModelScope.launch(Dispatchers.IO) {
             settings.saveExecutionMode(value)
         }
+    }
+
+    fun startPreviewConfirmed() {
+        if (voiceConfigState.value.muteMic) {
+            showBanner("الميكروفون مكتوم حالياً — ألغِ الكتم لسماع صوتك")
+        }
+        previewEngine.start(voiceConfigState.value)
     }
 
     fun togglePreview() {
@@ -265,6 +300,9 @@ class HomeViewModel(
             val ctx = appContext
             if (ctx != null && !previewEngine.hasHeadsetConnected(ctx)) {
                 showBanner("يُنصح بتوصيل سماعة أذن لتفادي صدى أو صفير الصوت")
+            }
+            if (voiceConfigState.value.muteMic) {
+                showBanner("الميكروفون مكتوم حالياً — ألغِ الكتم لسماع صوتك")
             }
             previewEngine.start(voiceConfigState.value)
         }

@@ -22,7 +22,7 @@ data class VoiceConfig(
     // Calibrated specifically to user's raw voice fingerprint (F0=121.5Hz, 9.4kHz hiss peak)
     val pitchSemitones: Float = 8.3f,
     val formantShift: Float = 0.68f,
-    val eqBandsDb: List<Float> = listOf(-6.5f, -4.0f, 0.8f, 3.6f, -5.0f),
+    val eqBandsDb: List<Float> = listOf(-6.5f, -2.6f, 0.8f, 2.0f, -5.0f),
 
     val robotFreqHz: Float = 0f,
     val robotMix: Float = 0f,
@@ -49,7 +49,7 @@ data class VoiceConfig(
     val subOctaveMix: Float = 0f,
 
     val noiseGateDb: Float = -80f,
-    val gainDb: Float = 2.2f,
+    val gainDb: Float = 1.2f,
     val wetMix: Float = 1f,
 
     // Dedicated Natural Lift & Anti-Rasp / Anti-Hiss Polish System
@@ -230,21 +230,21 @@ data class VoiceConfig(
                 pitchSemitones = 7.2f,
                 softLiftAmount = 0.14f,
                 formantShift = 0.58f,
-                eqBandsDb = listOf(-5.5f, -3.2f, 1.0f, 3.2f, -4.5f),
+                eqBandsDb = listOf(-5.5f, -2.0f, 1.0f, 1.8f, -4.5f),
                 deRaspAmount = 0.78f,
                 deEssAmount = 0.85f,
                 hissCutAmount = 0.76f,
-                gainDb = 2.0f
+                gainDb = 1.2f
             )
             VoicePreset.FEMALE -> base.copy(
                 pitchSemitones = 8.3f,
                 softLiftAmount = 0.20f,
                 formantShift = 0.68f,
-                eqBandsDb = listOf(-6.5f, -4.0f, 0.8f, 3.6f, -5.0f),
+                eqBandsDb = listOf(-6.5f, -2.6f, 0.8f, 2.0f, -5.0f),
                 deRaspAmount = 0.80f,
                 deEssAmount = 0.88f,
                 hissCutAmount = 0.80f,
-                gainDb = 2.2f
+                gainDb = 1.2f
             )
             VoicePreset.BROADCAST -> base.copy(
                 pitchSemitones = -1.7f,
@@ -415,7 +415,13 @@ data class VoiceConfig(
             if (buf.int != CONFIG_MAGIC) return false
             if (buf.int != CONFIG_VERSION) return false
             val stored = ByteBuffer.wrap(bytes, PACKET_SIZE - 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
-            return computeFnv1a(bytes, PACKET_SIZE - 4) == stored
+            if (computeFnv1a(bytes, PACKET_SIZE - 4) != stored) return false
+            // Verify all 31 float fields (bytes 20..143) are finite, matching native isConfigValid()
+            buf.position(20)
+            repeat((PACKET_SIZE - 4 - 20) / 4) {
+                if (!buf.float.isFinite()) return false
+            }
+            return true
         }
 
         fun fromPacketBytes(bytes: ByteArray?): VoiceConfig? {
@@ -538,10 +544,10 @@ data class VoiceConfig(
                     noiseGateDb = obj.optDouble("noiseGateDb", -80.0).toFloat(),
                     gainDb = obj.optDouble("gainDb", 1.2).toFloat(),
                     wetMix = obj.optDouble("wetMix", 1.0).toFloat(),
-                    softLiftAmount = obj.optDouble("softLiftAmount", 0.52).toFloat(),
-                    deRaspAmount = obj.optDouble("deRaspAmount", 0.78).toFloat(),
-                    deEssAmount = obj.optDouble("deEssAmount", 0.82).toFloat(),
-                    hissCutAmount = obj.optDouble("hissCutAmount", 0.58).toFloat()
+                    softLiftAmount = obj.optDouble("softLiftAmount", 0.20).toFloat(),
+                    deRaspAmount = obj.optDouble("deRaspAmount", 0.80).toFloat(),
+                    deEssAmount = obj.optDouble("deEssAmount", 0.88).toFloat(),
+                    hissCutAmount = obj.optDouble("hissCutAmount", 0.80).toFloat()
                 )
             } catch (_: Throwable) {
                 VoiceConfig()

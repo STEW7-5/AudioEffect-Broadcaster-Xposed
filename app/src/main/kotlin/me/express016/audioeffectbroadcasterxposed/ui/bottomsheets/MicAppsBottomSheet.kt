@@ -67,17 +67,20 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
     val pm = remember { context.packageManager }
     val selectedApps by viewModel.micTargetApps.collectAsStateWithLifecycle()
     val allAppsMic by viewModel.allAppsMic.collectAsStateWithLifecycle()
+    val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
 
     var installedApps by remember { mutableStateOf<List<AppUiModel>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(settingsLoaded) {
+        if (!settingsLoaded) return@LaunchedEffect
+        val initialSelected = selectedApps
         installedApps = withContext(Dispatchers.IO) {
             pm.getInstalledApplications(0)
                 .filter { info ->
                     val isUserApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0
-                    val isPreselected = selectedApps.contains(info.packageName)
+                    val isPreselected = initialSelected.contains(info.packageName)
                     val isMeet = info.packageName.contains("tachyon") ||
                         info.packageName.contains("meetings")
                     (isUserApp || isPreselected || isMeet) &&
@@ -93,7 +96,7 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
                 }
                 .distinctBy { it.packageName }
                 .sortedWith(
-                    compareByDescending<AppUiModel> { selectedApps.contains(it.packageName) }
+                    compareByDescending<AppUiModel> { initialSelected.contains(it.packageName) }
                         .thenBy { it.label.lowercase() }
                 )
         }
@@ -113,7 +116,6 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
         modifier = Modifier
             .fillMaxWidth()
             .imePadding()
-            .navigationBarsPadding()
             .padding(horizontal = 16.dp)
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -153,7 +155,7 @@ fun MicAppsSheetContent(viewModel: HomeViewModel) {
                         color = VfTextPrimary
                     )
                     Text(
-                        text = "يعترض أي تطبيق يستخدم الميكروفون (مع مزامنة Zygisk *)",
+                        text = "يشمل أي تطبيق يستخدم الميكروفون تلقائياً",
                         fontSize = 11.sp,
                         color = VfTextSecondary
                     )

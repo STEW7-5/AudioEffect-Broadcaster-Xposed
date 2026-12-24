@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -69,7 +71,33 @@ jobs:
           rm -rf "$STAGE"
           mkdir -p "$STAGE/zygisk"
           cp -r zygisk/module_template/* "$STAGE/"
+
+          # Normalize all module template permissions cleanly before zipping
+          find "$STAGE" -type d -exec chmod 755 {} +
+          find "$STAGE" -type f -exec chmod 644 {} +
           chmod 755 "$STAGE/META-INF/com/google/android/update-binary"
+          [ -f "$STAGE/customize.sh" ] && chmod 755 "$STAGE/customize.sh"
+          [ -f "$STAGE/post-fs-data.sh" ] && chmod 755 "$STAGE/post-fs-data.sh"
+          [ -f "$STAGE/service.sh" ] && chmod 755 "$STAGE/service.sh"
+
+          assert_16kb_align() {
+            local SO_FILE="$1"
+            local LABEL="$2"
+            echo "=== LOAD segments ($LABEL) ==="
+            "$READELF_BIN" -lW "$SO_FILE" | grep -E 'LOAD|GNU_RELRO'
+            python3 - "$SO_FILE" "$READELF_BIN" <<'PYEOF'
+          import subprocess, sys
+          so, readelf = sys.argv[1], sys.argv[2]
+          out = subprocess.check_output([readelf, "-lW", so], text=True)
+          loads = [line for line in out.splitlines() if line.strip().startswith("LOAD")]
+          assert loads, f"No LOAD segments in {so}"
+          for line in loads:
+              align_tok = line.strip().split()[-1]
+              align = int(align_tok, 16)
+              assert align >= 0x4000, f"FAIL: {so} LOAD align {hex(align)} < 0x4000"
+          print(f"OK: {so} ({len(loads)} LOAD segments >= 16KB)")
+          PYEOF
+          }
 
           for ABI in arm64-v8a armeabi-v7a x86_64; do
             OUT="$GITHUB_WORKSPACE/build_zygisk_$ABI"
@@ -84,16 +112,29 @@ jobs:
             SO="$OUT/libvoiceforge_zygisk.so"
 
             # Verify mandatory Zygisk exports are visible
-            "$NM_BIN" -D "$SO" | grep -q 'zygisk_module_entry'
-            "$NM_BIN" -D "$SO" | grep -q 'zygisk_companion_entry'
-            # Verify 16 KB ELF LOAD alignment for Android 15/16
-            echo "=== LOAD segments ($ABI) ==="
-            "$READELF_BIN" -l "$SO" | grep -E 'LOAD|Align' | head -n 10
+            "$NM_BIN" -D --defined-only "$SO" | grep -q ' T zygisk_module_entry$'
+            "$NM_BIN" -D --defined-only "$SO" | grep -q ' T zygisk_companion_entry$'
+            # Assert 16 KB ELF LOAD alignment for Android 15/16
+            assert_16kb_align "$SO" "zygisk-$ABI"
 
             cp "$SO" "$STAGE/zygisk/${ABI}.so"
+            chmod 644 "$STAGE/zygisk/${ABI}.so"
+          done
+
+          # Verify APK native library 16 KB alignment & zipalign -P 16
+          ZIPALIGN_BIN="$ANDROID_SDK_ROOT/build-tools/36.0.0/zipalign"
+          REL_APK="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          "$ZIPALIGN_BIN" -c -P 16 4 "$REL_APK"
+          APK_SO_TMP="$GITHUB_WORKSPACE/apk_so_check"
+          rm -rf "$APK_SO_TMP" && mkdir -p "$APK_SO_TMP"
+          unzip -o "$REL_APK" 'lib/*/libvoiceforge_dsp.so' -d "$APK_SO_TMP"
+          for APK_ABI in arm64-v8a armeabi-v7a x86_64; do
+            assert_16kb_align "$APK_SO_TMP/lib/$APK_ABI/libvoiceforge_dsp.so" "apk-$APK_ABI"
           done
 
           (cd "$STAGE" && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+          sha256sum "$GITHUB_WORKSPACE/$ZIP_NAME" "$REL_APK" > "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+          cat "$GITHUB_WORKSPACE/SHA256SUMS.txt"
           unzip -l "$GITHUB_WORKSPACE/$ZIP_NAME"
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
 
@@ -109,4 +150,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VoiceForge-Zygisk-Module
-          path: ${{ env.ZIP_NAME }}
+          path: |
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt

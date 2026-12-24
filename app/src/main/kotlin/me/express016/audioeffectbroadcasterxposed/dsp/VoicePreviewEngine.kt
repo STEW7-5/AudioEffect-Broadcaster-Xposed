@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -22,11 +23,11 @@ import kotlin.math.sqrt
 /**
  * Live local Mic -> VoiceForge DSP -> Speaker/Headset monitor.
  * Hardened with:
- *  - Atomic lifecycle generation guard (safe rapid start/stop!)
- *  - Sample rate fallback (48k -> 44.1k -> 16k) + STATE_INITIALIZED checks
+ *  - Atomic lifecycle generation guard + clean join/stop on restart
+ *  - Sample rate fallback (48k -> 44.1k -> 16k) with actual STATE_INITIALIZED probe
+ *  - AtomicBoolean configDirty (zero dropped updates)
  *  - Low-latency AudioTrack mode (API 26+ PERFORMANCE_MODE_LOW_LATENCY)
- *  - Headset detection helper to prevent loudspeaker acoustic feedback howl
- *  - Error reporting StateFlow & clean break on negative AudioRecord.read() errors
+ *  - Headset detection helper & suppressed spurious errors on intentional stop()
  */
 class VoicePreviewEngine {
     private val _isRunning = MutableStateFlow(false)
@@ -41,14 +42,17 @@ class VoicePreviewEngine {
     private val lifecycleLock = Any()
     private val generation = AtomicInteger(0)
     private val latestConfig = AtomicReference(VoiceConfig())
-    @Volatile
-    private var configDirty = true
+    private val configDirty = AtomicBoolean(true)
     @Volatile
     private var running = false
+    @Volatile
+    private var workerThread: Thread? = null
+    @Volatile
+    private var activeRecorder: AudioRecord? = null
 
     fun updateConfig(config: VoiceConfig) {
         latestConfig.set(config.copy(enabled = true))
-        configDirty = true
+        configDirty.set(true)
     }
 
     fun clearError() {
@@ -71,57 +75,70 @@ class VoicePreviewEngine {
     @SuppressLint("MissingPermission")
     fun start(config: VoiceConfig) {
         val myGen: Int
+        val prevThread: Thread?
         synchronized(lifecycleLock) {
             if (running) return
+            prevThread = workerThread
             myGen = generation.incrementAndGet()
             latestConfig.set(config.copy(enabled = true))
-            configDirty = true
+            configDirty.set(true)
             running = true
             _error.value = null
             _isRunning.value = true
         }
 
-        thread(name = "VoiceForgePreview-$myGen", priority = Thread.MAX_PRIORITY) {
+        val t = thread(name = "VoiceForgePreview-$myGen", priority = Thread.MAX_PRIORITY) {
+            // Wait briefly for any previous session to finish releasing AudioRecord hardware
+            try { prevThread?.join(400) } catch (_: Throwable) {}
+            if (!running || generation.get() != myGen) return@thread
+
             var recorder: AudioRecord? = null
             var player: AudioTrack? = null
             var nativeHandle = 0L
 
             try {
-                // Probe supported capture sample rate cleanly
-                var chosenRate = 48000
+                // Probe supported capture sample rate AND verify actual STATE_INITIALIZED
+                var chosenRate = 0
                 var minRec = -1
                 for (sr in intArrayOf(48000, 44100, 16000)) {
                     val m = AudioRecord.getMinBufferSize(
                         sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                     )
-                    if (m > 0) {
+                    if (m <= 0) continue
+                    val candidate = try {
+                        AudioRecord(
+                            MediaRecorder.AudioSource.MIC,
+                            sr,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            m.coerceAtLeast(2048)
+                        )
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                        recorder = candidate
                         chosenRate = sr
                         minRec = m
                         break
+                    } else {
+                        try { candidate?.release() } catch (_: Throwable) {}
                     }
                 }
-                if (minRec <= 0) {
-                    _error.value = "تعذر تهيئة الميكروفون على هذا الجهاز"
+                if (recorder == null || chosenRate <= 0 || minRec <= 0) {
+                    if (running && generation.get() == myGen) {
+                        _error.value = "الميكروفون مشغول بتطبيق آخر أو تعذر تهيئته"
+                    }
                     return@thread
                 }
+                activeRecorder = recorder
 
                 val minPlay = AudioTrack.getMinBufferSize(
                     chosenRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(1024)
 
-                val frameBuf = ShortArray(256.coerceAtMost(minRec / 2).coerceAtLeast(160))
-
-                recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    chosenRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minRec.coerceAtLeast(frameBuf.size * 4)
-                )
-                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                    _error.value = "الميكروفون مشغول بتطبيق آخر أو لا يملك الصلاحية"
-                    return@thread
-                }
+                // ~10ms buffer balances low latency against underruns on busy devices
+                val frameBuf = ShortArray((chosenRate / 100).coerceIn(256, 512))
 
                 val attrsBuilder = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -148,7 +165,9 @@ class VoicePreviewEngine {
                 }
                 player = trackBuilder.build()
                 if (player.state != AudioTrack.STATE_INITIALIZED) {
-                    _error.value = "تعذر تشغيل مخرج الصوت للمعاينة"
+                    if (running && generation.get() == myGen) {
+                        _error.value = "تعذر تشغيل مخرج الصوت للمعاينة"
+                    }
                     return@thread
                 }
 
@@ -162,24 +181,25 @@ class VoicePreviewEngine {
                 }
                 kotlinDsp.prepare(chosenRate, 1)
                 kotlinDsp.setConfig(initCfg)
-                configDirty = false
+                configDirty.set(false)
 
                 recorder.startRecording()
                 player.play()
 
                 while (running && generation.get() == myGen) {
-                    if (configDirty) {
+                    if (configDirty.getAndSet(false)) {
                         val cfg = latestConfig.get()
                         if (useNative && nativeHandle != 0L) {
                             useNative = NativeDsp.nativeSetConfigBytes(nativeHandle, cfg.toPacketBytes())
                         }
                         kotlinDsp.setConfig(cfg)
-                        configDirty = false
                     }
 
                     val read = recorder.read(frameBuf, 0, frameBuf.size)
                     if (read < 0) {
-                        _error.value = "انقطعت قراءة الميكروفون (رمز $read)"
+                        if (running && generation.get() == myGen) {
+                            _error.value = "انقطعت قراءة الميكروفون (رمز $read)"
+                        }
                         break
                     }
                     if (read > 0) {
@@ -199,8 +219,11 @@ class VoicePreviewEngine {
                     }
                 }
             } catch (t: Throwable) {
-                _error.value = "خطأ في المعاينة: ${t.message ?: "غير معروف"}"
+                if (running && generation.get() == myGen) {
+                    _error.value = "خطأ في المعاينة: ${t.message ?: "غير معروف"}"
+                }
             } finally {
+                if (activeRecorder === recorder) activeRecorder = null
                 try { recorder?.stop() } catch (_: Throwable) {}
                 try { recorder?.release() } catch (_: Throwable) {}
                 try { player?.stop() } catch (_: Throwable) {}
@@ -213,18 +236,25 @@ class VoicePreviewEngine {
                         _level.value = 0f
                         _isRunning.value = false
                         running = false
+                        workerThread = null
                     }
                 }
             }
         }
+        synchronized(lifecycleLock) {
+            if (generation.get() == myGen) workerThread = t
+        }
     }
 
     fun stop() {
+        val rec: AudioRecord?
         synchronized(lifecycleLock) {
             generation.incrementAndGet()
             running = false
+            rec = activeRecorder
             _level.value = 0f
             _isRunning.value = false
         }
+        try { rec?.stop() } catch (_: Throwable) {}
     }
 }

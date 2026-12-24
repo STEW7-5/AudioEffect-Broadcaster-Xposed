@@ -1,7 +1,7 @@
 #include <jni.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 #include "dsp_engine.h"
 
 using voiceforge::VoiceConfigPacket;
@@ -21,6 +21,26 @@ inline bool isAligned(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & (alignof(T) - 1u)) == 0u;
 }
 
+template <typename T, typename ProcessFn>
+inline void processUnalignedChunked(uint8_t* ptr, int frames, int channels, ProcessFn&& fn) {
+    constexpr size_t kChunkSamples = 512;
+    alignas(16) T stackBuf[kChunkSamples];
+    const size_t maxFramesPerChunk = std::max<size_t>(1, kChunkSamples / static_cast<size_t>(channels));
+    const size_t frameBytes = static_cast<size_t>(channels) * sizeof(T);
+    int remaining = frames;
+    uint8_t* cur = ptr;
+    while (remaining > 0) {
+        int batch = static_cast<int>(std::min<size_t>(static_cast<size_t>(remaining), maxFramesPerChunk));
+        size_t bytes = static_cast<size_t>(batch) * frameBytes;
+        std::memcpy(stackBuf, cur, bytes);
+        fn(stackBuf, batch, channels);
+        std::memcpy(cur, stackBuf, bytes);
+        cur += bytes;
+        remaining -= batch;
+    }
+}
+
+// Note: Caller (Kotlin VoicePreviewEngine) serializes access per native handle.
 } // namespace
 
 extern "C" {
@@ -95,13 +115,17 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessPcm16
     if (frameCount <= 0) return;
 
     jshort* ptr = env->GetShortArrayElements(data, nullptr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
     if (!ptr) return;
 
     try {
         engine->processPcm16(reinterpret_cast<int16_t*>(ptr + offsetSamples), frameCount, channels);
     } catch (...) {
         if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
-            std::memset(ptr + offsetSamples, 0, static_cast<size_t>(frameCount) * channels * sizeof(int16_t));
+            std::memset(ptr + offsetSamples, 0, static_cast<size_t>(sampleCount) * sizeof(int16_t));
         }
     }
     env->ReleaseShortArrayElements(data, ptr, 0);
@@ -120,22 +144,23 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessPcm16
     if (frameCount <= 0) return;
 
     jbyte* ptr = env->GetByteArrayElements(data, nullptr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
     if (!ptr) return;
 
     uint8_t* bytePtr = reinterpret_cast<uint8_t*>(ptr + offsetBytes);
-    const size_t usedBytes = static_cast<size_t>(frameCount) * channels * sizeof(int16_t);
     try {
         if (isAligned<int16_t>(bytePtr)) {
             engine->processPcm16(reinterpret_cast<int16_t*>(bytePtr), frameCount, channels);
         } else {
-            std::vector<int16_t> tmp(static_cast<size_t>(frameCount) * channels);
-            std::memcpy(tmp.data(), bytePtr, usedBytes);
-            engine->processPcm16(tmp.data(), frameCount, channels);
-            std::memcpy(bytePtr, tmp.data(), usedBytes);
+            processUnalignedChunked<int16_t>(bytePtr, frameCount, channels,
+                [engine](int16_t* b, int f, int c) { engine->processPcm16(b, f, c); });
         }
     } catch (...) {
         if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
-            std::memset(bytePtr, 0, usedBytes);
+            std::memset(bytePtr, 0, static_cast<size_t>(sizeBytes));
         }
     }
     env->ReleaseByteArrayElements(data, ptr, 0);
@@ -154,13 +179,17 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessFloat
     if (frameCount <= 0) return;
 
     jfloat* ptr = env->GetFloatArrayElements(data, nullptr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
     if (!ptr) return;
 
     try {
         engine->processFloat32(ptr + offsetSamples, frameCount, channels);
     } catch (...) {
         if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
-            std::memset(ptr + offsetSamples, 0, static_cast<size_t>(frameCount) * channels * sizeof(float));
+            std::memset(ptr + offsetSamples, 0, static_cast<size_t>(sampleCount) * sizeof(float));
         }
     }
     env->ReleaseFloatArrayElements(data, ptr, 0);
@@ -185,31 +214,52 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessDirec
         // Android AudioFormat constants: PCM_16BIT=2, PCM_8BIT=3, PCM_FLOAT=4
         if (encoding == 4) {
             int frames = (sizeBytes / 4) / channels;
-            if (frames <= 0) return;
-            const size_t usedBytes = static_cast<size_t>(frames) * channels * sizeof(float);
+            if (frames <= 0) {
+                if (zeroLeak) std::memset(ptr, 0, static_cast<size_t>(sizeBytes));
+                return;
+            }
             if (isAligned<float>(ptr)) {
                 engine->processFloat32(reinterpret_cast<float*>(ptr), frames, channels);
             } else {
-                std::vector<float> tmp(static_cast<size_t>(frames) * channels);
-                std::memcpy(tmp.data(), ptr, usedBytes);
-                engine->processFloat32(tmp.data(), frames, channels);
-                std::memcpy(ptr, tmp.data(), usedBytes);
+                processUnalignedChunked<float>(ptr, frames, channels,
+                    [engine](float* b, int f, int c) { engine->processFloat32(b, f, c); });
+            }
+            if (zeroLeak) {
+                size_t used = static_cast<size_t>(frames) * channels * sizeof(float);
+                if (used < static_cast<size_t>(sizeBytes)) {
+                    std::memset(ptr + used, 0, static_cast<size_t>(sizeBytes) - used);
+                }
             }
         } else if (encoding == 3) {
             int frames = sizeBytes / channels;
-            if (frames <= 0) return;
+            if (frames <= 0) {
+                if (zeroLeak) std::memset(ptr, 128, static_cast<size_t>(sizeBytes));
+                return;
+            }
             engine->processPcm8(ptr, frames, channels);
+            if (zeroLeak) {
+                size_t used = static_cast<size_t>(frames) * channels;
+                if (used < static_cast<size_t>(sizeBytes)) {
+                    std::memset(ptr + used, 128, static_cast<size_t>(sizeBytes) - used);
+                }
+            }
         } else if (encoding == 2) {
             int frames = (sizeBytes / 2) / channels;
-            if (frames <= 0) return;
-            const size_t usedBytes = static_cast<size_t>(frames) * channels * sizeof(int16_t);
+            if (frames <= 0) {
+                if (zeroLeak) std::memset(ptr, 0, static_cast<size_t>(sizeBytes));
+                return;
+            }
             if (isAligned<int16_t>(ptr)) {
                 engine->processPcm16(reinterpret_cast<int16_t*>(ptr), frames, channels);
             } else {
-                std::vector<int16_t> tmp(static_cast<size_t>(frames) * channels);
-                std::memcpy(tmp.data(), ptr, usedBytes);
-                engine->processPcm16(tmp.data(), frames, channels);
-                std::memcpy(ptr, tmp.data(), usedBytes);
+                processUnalignedChunked<int16_t>(ptr, frames, channels,
+                    [engine](int16_t* b, int f, int c) { engine->processPcm16(b, f, c); });
+            }
+            if (zeroLeak) {
+                size_t used = static_cast<size_t>(frames) * channels * sizeof(int16_t);
+                if (used < static_cast<size_t>(sizeBytes)) {
+                    std::memset(ptr + used, 0, static_cast<size_t>(sizeBytes) - used);
+                }
             }
         } else if (zeroLeak) {
             std::memset(ptr, 0, static_cast<size_t>(sizeBytes));
