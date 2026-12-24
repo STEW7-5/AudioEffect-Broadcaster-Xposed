@@ -22,13 +22,22 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK & CMake
+      - name: Install Android SDK 36, NDK 27 & CMake
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -57,7 +66,7 @@ jobs:
             "$CMAKE_BIN" -S zygisk -B "$OUT" -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
               -DANDROID_ABI="$ABI" \
-              -DANDROID_PLATFORM=android-26 \
+              -DANDROID_PLATFORM=android-24 \
               -DCMAKE_BUILD_TYPE=Release
             "$CMAKE_BIN" --build "$OUT" -j"$(nproc)"
             cp "$OUT/libvoiceforge_zygisk.so" "$STAGE/zygisk/${ABI}.so"

@@ -25,8 +25,10 @@ target_compile_options(voiceforge_zygisk PRIVATE
     -Wall
 )
 
+# Mandatory 16 KB ELF page alignment for Android 15/16+ (API 35/36)
 target_link_options(voiceforge_zygisk PRIVATE
     -Wl,--exclude-libs,ALL
+    -Wl,-z,max-page-size=16384
 )
 
 target_link_libraries(voiceforge_zygisk

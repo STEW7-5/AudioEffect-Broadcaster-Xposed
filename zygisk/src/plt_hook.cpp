@@ -131,16 +131,27 @@ int patchDynamicObject(
     void* newFunc,
     void** origOut
 ) {
-    uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    // dlpi_addr is the exact load bias (slide) computed by Bionic linker for PIE/shared ELFs.
+    uintptr_t loadBias = static_cast<uintptr_t>(info->dlpi_addr);
     const Elf_Dyn* dyn = nullptr;
+    uintptr_t minVaddr = ~static_cast<uintptr_t>(0);
 
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
-        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const Elf_Dyn*>(base + info->dlpi_phdr[i].p_vaddr);
-            break;
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_LOAD && ph.p_vaddr < minVaddr) {
+            minVaddr = static_cast<uintptr_t>(ph.p_vaddr);
+        } else if (ph.p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const Elf_Dyn*>(loadBias + ph.p_vaddr);
         }
     }
     if (!dyn) return 0;
+
+    // Convert a DT_* pointer entry safely (handles both absolute relocated and relative vaddr values)
+    auto resolveDynPtr = [loadBias, minVaddr](uintptr_t val) -> uintptr_t {
+        if (val == 0) return 0;
+        if (loadBias != 0 && val >= loadBias + minVaddr) return val;
+        return loadBias + val;
+    };
 
     const Elf_Sym* symTab = nullptr;
     const char* strTab = nullptr;
@@ -155,16 +166,13 @@ int patchDynamicObject(
     for (const Elf_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
         switch (d->d_tag) {
             case DT_SYMTAB:
-                symTab = reinterpret_cast<const Elf_Sym*>(
-                    d->d_un.d_ptr > base ? d->d_un.d_ptr : base + d->d_un.d_ptr);
+                symTab = reinterpret_cast<const Elf_Sym*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
                 break;
             case DT_STRTAB:
-                strTab = reinterpret_cast<const char*>(
-                    d->d_un.d_ptr > base ? d->d_un.d_ptr : base + d->d_un.d_ptr);
+                strTab = reinterpret_cast<const char*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
                 break;
             case DT_JMPREL:
-                jmprel = reinterpret_cast<const void*>(
-                    d->d_un.d_ptr > base ? d->d_un.d_ptr : base + d->d_un.d_ptr);
+                jmprel = reinterpret_cast<const void*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
                 break;
             case DT_PLTRELSZ:
                 jmprelSize = static_cast<size_t>(d->d_un.d_val);
@@ -173,15 +181,13 @@ int patchDynamicObject(
                 pltRelType = static_cast<int>(d->d_un.d_val);
                 break;
             case DT_REL:
-                rel = reinterpret_cast<const Elf_Rel*>(
-                    d->d_un.d_ptr > base ? d->d_un.d_ptr : base + d->d_un.d_ptr);
+                rel = reinterpret_cast<const Elf_Rel*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
                 break;
             case DT_RELSZ:
                 relSize = static_cast<size_t>(d->d_un.d_val);
                 break;
             case DT_RELA:
-                rela = reinterpret_cast<const Elf_Rela*>(
-                    d->d_un.d_ptr > base ? d->d_un.d_ptr : base + d->d_un.d_ptr);
+                rela = reinterpret_cast<const Elf_Rela*>(resolveDynPtr(static_cast<uintptr_t>(d->d_un.d_ptr)));
                 break;
             case DT_RELASZ:
                 relaSize = static_cast<size_t>(d->d_un.d_val);
@@ -196,18 +202,18 @@ int patchDynamicObject(
     int patched = 0;
     if (jmprel && jmprelSize > 0) {
         if (pltRelType == DT_RELA) {
-            patched += patchRelTable(base, static_cast<const Elf_Rela*>(jmprel),
+            patched += patchRelTable(loadBias, static_cast<const Elf_Rela*>(jmprel),
                                      jmprelSize, symTab, strTab, targetSym, newFunc, origOut);
         } else if (pltRelType == DT_REL) {
-            patched += patchRelTable(base, static_cast<const Elf_Rel*>(jmprel),
+            patched += patchRelTable(loadBias, static_cast<const Elf_Rel*>(jmprel),
                                      jmprelSize, symTab, strTab, targetSym, newFunc, origOut);
         }
     }
     if (rel && relSize > 0) {
-        patched += patchRelTable(base, rel, relSize, symTab, strTab, targetSym, newFunc, origOut);
+        patched += patchRelTable(loadBias, rel, relSize, symTab, strTab, targetSym, newFunc, origOut);
     }
     if (rela && relaSize > 0) {
-        patched += patchRelTable(base, rela, relaSize, symTab, strTab, targetSym, newFunc, origOut);
+        patched += patchRelTable(loadBias, rela, relaSize, symTab, strTab, targetSym, newFunc, origOut);
     }
 
     return patched;

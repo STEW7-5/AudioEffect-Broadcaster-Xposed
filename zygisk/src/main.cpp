@@ -100,6 +100,7 @@ struct SlRecorderState {
     VoiceDspEngine dsp;
     int sampleRate = 48000;
     int channels = 1;
+    int bitsPerSample = 16;
     uint32_t lastSeq = 0;
     uint32_t lastFlags = 0;
     slAndroidSimpleBufferQueueCallback realCb = nullptr;
@@ -107,7 +108,6 @@ struct SlRecorderState {
     std::deque<SlQueuedBuf> queue;
     SLAndroidSimpleBufferQueueItf_ patchedVtable{};
     const SLAndroidSimpleBufferQueueItf_* origVtable = nullptr;
-    const SLAndroidSimpleBufferQueueItf_* origInterface = nullptr;
 };
 
 std::mutex g_mutex;
@@ -120,7 +120,8 @@ uint64_t g_lastCheckMs = 0;
 bool g_hooksInstalled = false;
 
 std::unordered_map<AAudioStream*, StreamInfo*> g_streams;
-std::unordered_map<AAudioStreamBuilder*, CallbackWrapper*> g_builderCallbacks;
+// Retain CallbackWrapper lifetime safely across builder reuse / stream open
+std::vector<CallbackWrapper*> g_callbackWrappers;
 std::unordered_map<SLObjectItf, SlRecorderState*> g_slRecorderObjs;
 std::unordered_map<SLAndroidSimpleBufferQueueItf, SlRecorderState*> g_slQueues;
 
@@ -155,25 +156,36 @@ bool makePageWritable(const void* addr, size_t len) {
 }
 
 void resolveAAudioSymbols() {
+    // 1. Try default symbol lookup first (namespace-safe on Android 12-16)
+    auto sym = [](const char* name) -> void* {
+        void* p = dlsym(RTLD_DEFAULT, name);
+        return p;
+    };
+
+    // 2. Try already-loaded libaaudio.so without triggering namespace violation
     void* lib = dlopen("libaaudio.so", RTLD_NOW | RTLD_NOLOAD);
     if (!lib) lib = dlopen("libaaudio.so", RTLD_NOW);
-    if (!lib) return;
+
+    auto getSym = [&](const char* name) -> void* {
+        void* p = lib ? dlsym(lib, name) : nullptr;
+        return p ? p : sym(name);
+    };
 
     if (!orig_AAudio_read)
-        orig_AAudio_read = reinterpret_cast<Fn_AAudio_read>(dlsym(lib, "AAudioStream_read"));
+        orig_AAudio_read = reinterpret_cast<Fn_AAudio_read>(getSym("AAudioStream_read"));
     if (!orig_AAudio_close)
-        orig_AAudio_close = reinterpret_cast<Fn_AAudio_close>(dlsym(lib, "AAudioStream_close"));
+        orig_AAudio_close = reinterpret_cast<Fn_AAudio_close>(getSym("AAudioStream_close"));
     if (!orig_AAudio_getSampleRate)
-        orig_AAudio_getSampleRate = reinterpret_cast<Fn_AAudio_getSampleRate>(dlsym(lib, "AAudioStream_getSampleRate"));
+        orig_AAudio_getSampleRate = reinterpret_cast<Fn_AAudio_getSampleRate>(getSym("AAudioStream_getSampleRate"));
     if (!orig_AAudio_getChannelCount)
-        orig_AAudio_getChannelCount = reinterpret_cast<Fn_AAudio_getChannelCount>(dlsym(lib, "AAudioStream_getChannelCount"));
+        orig_AAudio_getChannelCount = reinterpret_cast<Fn_AAudio_getChannelCount>(getSym("AAudioStream_getChannelCount"));
     if (!orig_AAudio_getFormat)
-        orig_AAudio_getFormat = reinterpret_cast<Fn_AAudio_getFormat>(dlsym(lib, "AAudioStream_getFormat"));
+        orig_AAudio_getFormat = reinterpret_cast<Fn_AAudio_getFormat>(getSym("AAudioStream_getFormat"));
     if (!orig_AAudio_getDirection)
-        orig_AAudio_getDirection = reinterpret_cast<Fn_AAudio_getDirection>(dlsym(lib, "AAudioStream_getDirection"));
+        orig_AAudio_getDirection = reinterpret_cast<Fn_AAudio_getDirection>(getSym("AAudioStream_getDirection"));
     if (!orig_AAudioBuilder_setDataCallback)
         orig_AAudioBuilder_setDataCallback = reinterpret_cast<Fn_AAudioBuilder_setDataCallback>(
-            dlsym(lib, "AAudioStreamBuilder_setDataCallback"));
+            getSym("AAudioStreamBuilder_setDataCallback"));
 }
 
 uint64_t monotonicMs() {
@@ -327,14 +339,11 @@ void hooked_AAudioStreamBuilder_setDataCallback(
         return;
     }
 
+    // Do NOT delete wrappers early — a previously opened AAudioStream may still invoke it!
     auto* wrap = new CallbackWrapper{callback, userData};
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = g_builderCallbacks.find(builder);
-        if (it != g_builderCallbacks.end()) {
-            delete it->second;
-        }
-        g_builderCallbacks[builder] = wrap;
+        g_callbackWrappers.push_back(wrap);
     }
 
     orig_AAudioBuilder_setDataCallback(builder, proxy_AAudioDataCallback, wrap);
@@ -375,7 +384,8 @@ void proxy_SlRecorderCallback(SLAndroidSimpleBufferQueueItf bq, void* context) {
                 st->queue.pop_front();
                 const bool enabled = (g_config.flags & kFlagEnabled) != 0;
                 const bool hardMute = (g_config.flags & kFlagMuteMic) != 0;
-                if (buf.data && buf.sizeBytes >= 2 && (enabled || hardMute)) {
+                const bool zeroLeak = (g_config.flags & kFlagZeroLeak) != 0;
+                if (buf.data && buf.sizeBytes > 0 && (enabled || hardMute)) {
                     if (hardMute) {
                         std::memset(buf.data, 0, buf.sizeBytes);
                     } else {
@@ -384,9 +394,18 @@ void proxy_SlRecorderCallback(SLAndroidSimpleBufferQueueItf bq, void* context) {
                             st->lastSeq = g_config.sequence;
                             st->lastFlags = g_config.flags;
                         }
-                        int frameCount = static_cast<int>(buf.sizeBytes / (2 * st->channels));
-                        if (frameCount > 0) {
-                            st->dsp.processPcm16(static_cast<int16_t*>(buf.data), frameCount, st->channels);
+                        if (st->bitsPerSample == 16 && buf.sizeBytes >= 2) {
+                            int frameCount = static_cast<int>(buf.sizeBytes / (2 * st->channels));
+                            if (frameCount > 0) {
+                                st->dsp.processPcm16(static_cast<int16_t*>(buf.data), frameCount, st->channels);
+                            }
+                        } else if (st->bitsPerSample == 8) {
+                            int frameCount = static_cast<int>(buf.sizeBytes / st->channels);
+                            if (frameCount > 0) {
+                                st->dsp.processPcm8(static_cast<uint8_t*>(buf.data), frameCount, st->channels);
+                            }
+                        } else if (zeroLeak) {
+                            std::memset(buf.data, 0, buf.sizeBytes);
                         }
                     }
                 }
@@ -465,6 +484,9 @@ SLresult hooked_SlRecorderGetInterface(
         SLAndroidSimpleBufferQueueItf bq = *outItf;
         if (bq && *bq) {
             std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_slQueues.find(bq) != g_slQueues.end()) {
+                return res;
+            }
             auto it = g_slRecorderObjs.find(self);
             if (it != g_slRecorderObjs.end()) {
                 SlRecorderState* st = it->second;
@@ -501,16 +523,19 @@ SLresult hooked_SlCreateAudioRecorder(
     if (res == SL_RESULT_SUCCESS && pRecorder && *pRecorder) {
         int sr = 48000;
         int ch = 1;
+        int bps = 16;
         if (pAudioSnk && pAudioSnk->pFormat) {
             auto* fmt = static_cast<SLDataFormat_PCM*>(pAudioSnk->pFormat);
             if (fmt->formatType == SL_DATAFORMAT_PCM) {
                 if (fmt->samplesPerSec > 0) sr = static_cast<int>(fmt->samplesPerSec / 1000u);
                 if (fmt->numChannels > 0) ch = static_cast<int>(fmt->numChannels);
+                if (fmt->bitsPerSample > 0) bps = static_cast<int>(fmt->bitsPerSample);
             }
         }
         auto* st = new SlRecorderState();
         st->sampleRate = (sr >= 8000 && sr <= 192000) ? sr : 48000;
         st->channels = (ch >= 1 && ch <= 2) ? ch : 1;
+        st->bitsPerSample = bps;
         st->dsp.prepare(st->sampleRate, st->channels);
         st->dsp.setConfig(g_config);
 

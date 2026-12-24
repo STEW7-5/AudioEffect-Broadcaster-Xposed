@@ -15,6 +15,10 @@ target_include_directories(voiceforge_dsp PRIVATE
     ${NATIVE_SHARED_DIR}
 )
 
+target_link_options(voiceforge_dsp PRIVATE
+    -Wl,-z,max-page-size=16384
+)
+
 target_link_libraries(voiceforge_dsp
     log
 )

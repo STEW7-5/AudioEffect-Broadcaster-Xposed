@@ -1,5 +1,8 @@
 package me.express016.audioeffectbroadcasterxposed
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.SharedPreferences
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,8 +17,8 @@ import me.express016.audioeffectbroadcasterxposed.ui.theme.AudioEffectBroadcaste
 
 class MainActivity : ComponentActivity() {
 
-    private val prefs by lazy {
-        getSharedPreferences(PREFS, MODE_PRIVATE)
+    private val prefs: SharedPreferences by lazy {
+        openModulePrefs(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,4 +38,22 @@ class MainActivity : ComponentActivity() {
 
     @Keep
     fun isModuleActive() = false
+
+    companion object {
+        /**
+         * Official LSPosed "New XSharedPreferences" pattern (Android 8..16):
+         * Uses MODE_WORLD_READABLE so LSPosed hooks ContextImpl.getPreferencesDir()
+         * and exposes prefs safely to hooked target apps across Android 11-16 sandboxes.
+         * Falls back to MODE_PRIVATE if module is not yet active in LSPosed.
+         */
+        @Suppress("DEPRECATION")
+        @SuppressLint("WorldReadableFiles")
+        fun openModulePrefs(context: Context): SharedPreferences {
+            return try {
+                context.getSharedPreferences(PREFS, Context.MODE_WORLD_READABLE)
+            } catch (_: SecurityException) {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            }
+        }
+    }
 }

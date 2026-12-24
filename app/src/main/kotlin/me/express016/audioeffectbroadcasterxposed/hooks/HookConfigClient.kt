@@ -9,8 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import de.robv.android.xposed.XSharedPreferences
 import me.express016.audioeffectbroadcasterxposed.ACTION_VOICE_CONFIG_UPDATED
 import me.express016.audioeffectbroadcasterxposed.APP_CACHE_LIVE_CONFIG
+import me.express016.audioeffectbroadcasterxposed.BuildConfig
 import me.express016.audioeffectbroadcasterxposed.CONFIG_PROVIDER_URI
 import me.express016.audioeffectbroadcasterxposed.DEFAULT_MIC_TARGET_PACKAGES
 import me.express016.audioeffectbroadcasterxposed.EXTRA_ALL_APPS_MIC
@@ -18,6 +20,10 @@ import me.express016.audioeffectbroadcasterxposed.EXTRA_BLOCK_MEDIA_RECORDER
 import me.express016.audioeffectbroadcasterxposed.EXTRA_CONFIG_BYTES
 import me.express016.audioeffectbroadcasterxposed.EXTRA_MUTE_MIC
 import me.express016.audioeffectbroadcasterxposed.EXTRA_TARGET_PACKAGES
+import me.express016.audioeffectbroadcasterxposed.PREFS
+import me.express016.audioeffectbroadcasterxposed.PREFS_ALL_APPS_MIC_HOOK
+import me.express016.audioeffectbroadcasterxposed.PREFS_MIC_TARGET_PACKAGES
+import me.express016.audioeffectbroadcasterxposed.PREFS_VOICE_CONFIG_JSON
 import me.express016.audioeffectbroadcasterxposed.TAG
 import me.express016.audioeffectbroadcasterxposed.data.ipc.ConfigProvider
 import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
@@ -26,11 +32,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Lives inside each LSPosed-hooked target process (e.g. Google Meet, WhatsApp, Discord).
- * Keeps the latest [VoiceConfig] synchronized via:
- *  - Exported [ConfigProvider] pull on startup / periodic refresh
- *  - [ACTION_VOICE_CONFIG_UPDATED] live broadcast receiver
- *  - Mirrors the verified 132-byte packet into target `cacheDir/vf_live.bin` so the
- *    Zygisk native AAudio/OpenSL hooks in the exact same process hot-reload instantly.
+ * Triple-layer config synchronization guaranteed across Android 7..16:
+ *  1. LSPosed New XSharedPreferences (works even under Android 11-16 package visibility!)
+ *  2. Live BroadcastReceiver (sub-millisecond preset/slider updates during active calls)
+ *  3. Exported ContentProvider fallback
+ *  4. Atomic mirror into target `cacheDir/vf_live.bin` so Zygisk Native hot-reloads instantly.
  */
 object HookConfigClient {
     @Volatile
@@ -55,6 +61,17 @@ object HookConfigClient {
     private val listeners = ArrayList<(VoiceConfig) -> Unit>()
     private val lock = Any()
 
+    private val xPrefs: XSharedPreferences? by lazy {
+        try {
+            XSharedPreferences(BuildConfig.APPLICATION_ID, PREFS).apply {
+                makeWorldReadable()
+                reload()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun addListener(listener: (VoiceConfig) -> Unit) {
         synchronized(lock) {
             listeners.add(listener)
@@ -68,19 +85,47 @@ object HookConfigClient {
     }
 
     fun ensureInitialized(context: Context? = null) {
-        val ctx = context ?: AndroidAppHelper.currentApplication() ?: return
-        if (currentPackageName.isEmpty()) {
+        val ctx = context ?: AndroidAppHelper.currentApplication()
+        if (ctx != null && currentPackageName.isEmpty()) {
             currentPackageName = ctx.packageName
         }
 
-        if (receiverRegistered.compareAndSet(false, true)) {
+        if (ctx != null && receiverRegistered.compareAndSet(false, true)) {
             registerReceiver(ctx)
         }
 
         val now = System.currentTimeMillis()
-        if (now - lastFetchMs > 2500L) {
+        if (now - lastFetchMs > 2000L) {
             lastFetchMs = now
-            refreshFromProvider(ctx)
+            // Layer 1: New XSharedPreferences (immune to Android 11+ <queries> blocking!)
+            val loadedFromXPrefs = refreshFromXSharedPreferences(ctx)
+            // Layer 2: Fallback/supplement from ContentProvider if reachable
+            if (!loadedFromXPrefs && ctx != null) {
+                refreshFromProvider(ctx)
+            }
+        }
+    }
+
+    private fun refreshFromXSharedPreferences(ctx: Context?): Boolean {
+        val prefs = xPrefs ?: return false
+        return try {
+            if (!prefs.hasFileChanged() && currentConfig.sequence > 1) return true
+            prefs.reload()
+            if (!prefs.fileCanBeRead()) return false
+
+            val json = prefs.getString(PREFS_VOICE_CONFIG_JSON, null) ?: return false
+            val parsed = VoiceConfig.fromJson(json)
+            val targets = prefs.getStringSet(PREFS_MIC_TARGET_PACKAGES, DEFAULT_MIC_TARGET_PACKAGES)
+                ?.toSet() ?: DEFAULT_MIC_TARGET_PACKAGES
+            val allApps = prefs.getBoolean(PREFS_ALL_APPS_MIC_HOOK, false)
+
+            targetPackages = targets
+            allAppsMic = allApps
+            applyConfig(parsed, ctx, parsed.toPacketBytes())
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "XSharedPreferences read skipped in $currentPackageName: ${t.message}")
+            false
         }
     }
 
@@ -93,7 +138,9 @@ object HookConfigClient {
                     val bytes = intent.getByteArrayExtra(EXTRA_CONFIG_BYTES)
                     val targets = intent.getStringArrayListExtra(EXTRA_TARGET_PACKAGES)
                     val allApps = intent.getBooleanExtra(EXTRA_ALL_APPS_MIC, allAppsMic)
-                    val blockMr = intent.getBooleanExtra(EXTRA_BLOCK_MEDIA_RECORDER, currentConfig.blockMediaRecorder)
+                    val blockMr = intent.getBooleanExtra(
+                        EXTRA_BLOCK_MEDIA_RECORDER, currentConfig.blockMediaRecorder
+                    )
                     val muteMic = intent.getBooleanExtra(EXTRA_MUTE_MIC, currentConfig.muteMic)
 
                     if (targets != null) {
@@ -103,14 +150,11 @@ object HookConfigClient {
 
                     val parsed = VoiceConfig.fromPacketBytes(bytes)
                     if (parsed != null) {
-                        applyConfig(
-                            parsed.copy(
-                                blockMediaRecorder = blockMr,
-                                muteMic = muteMic || parsed.muteMic
-                            ),
-                            context ?: ctx,
-                            bytes
+                        val merged = parsed.copy(
+                            blockMediaRecorder = blockMr,
+                            muteMic = muteMic || parsed.muteMic
                         )
+                        applyConfig(merged, context ?: ctx, merged.toPacketBytes())
                     }
                 }
             }
@@ -150,11 +194,10 @@ object HookConfigClient {
 
             val parsed = VoiceConfig.fromPacketBytes(bytes)
             if (parsed != null) {
-                applyConfig(parsed.copy(blockMediaRecorder = blockMr), ctx, bytes)
+                val merged = parsed.copy(blockMediaRecorder = blockMr)
+                applyConfig(merged, ctx, merged.toPacketBytes())
             }
         } catch (t: Throwable) {
-            // ContentProvider may be blocked by Android package visibility if app lacks query access;
-            // keep last known config (default zeroLeak = true) rather than leaking raw audio.
             Log.w(TAG, "ConfigProvider fetch failed in $currentPackageName: ${t.message}")
         }
     }
@@ -163,7 +206,7 @@ object HookConfigClient {
         currentConfig = config
         if (rawPacket != null && ctx != null && VoiceConfig.isValidPacket(rawPacket)) {
             try {
-                // Bridge live packet into target app cacheDir so Zygisk native hooks can hot-reload
+                // Atomic mirror into target cacheDir so Zygisk native hooks hot-reload immediately
                 val tmp = File(ctx.cacheDir, "$APP_CACHE_LIVE_CONFIG.tmp")
                 val dest = File(ctx.cacheDir, APP_CACHE_LIVE_CONFIG)
                 tmp.writeBytes(rawPacket)

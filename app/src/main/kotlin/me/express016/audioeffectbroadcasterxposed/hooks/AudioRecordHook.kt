@@ -158,7 +158,11 @@ private fun handleAudioRecordRead(param: XC_MethodHook.MethodHookParam) {
 
     val firstArg = args[0]
     val isByteBuffer = firstArg is ByteBuffer
-    val offset = if (isByteBuffer) 0 else (args.getOrNull(1) as? Int ?: 0)
+    val offset = if (isByteBuffer) {
+        (param.getObjectExtra(EXTRA_BB_START_POS) as? Int) ?: 0
+    } else {
+        (args.getOrNull(1) as? Int ?: 0)
+    }
 
     try {
         val encoding = try { record.audioFormat } catch (_: Throwable) { AudioFormat.ENCODING_PCM_16BIT }
@@ -171,7 +175,11 @@ private fun handleAudioRecordRead(param: XC_MethodHook.MethodHookParam) {
             is ByteArray -> {
                 if (encoding == AudioFormat.ENCODING_PCM_8BIT) {
                     if (cfg.muteMic) {
-                        firstArg.fill(128.toByte(), offset.coerceAtLeast(0), (offset + readResult).coerceAtMost(firstArg.size))
+                        firstArg.fill(
+                            128.toByte(),
+                            offset.coerceAtLeast(0),
+                            (offset + readResult).coerceAtMost(firstArg.size)
+                        )
                     } else {
                         session.processByteBuffer(ByteBuffer.wrap(firstArg), offset, readResult, encoding, cfg)
                     }
@@ -183,12 +191,10 @@ private fun handleAudioRecordRead(param: XC_MethodHook.MethodHookParam) {
                 session.processFloats(firstArg, offset, readResult, cfg)
             }
             is ByteBuffer -> {
-                val startPos = if (firstArg.position() >= readResult) {
-                    firstArg.position() - readResult
-                } else {
-                    0
-                }
-                session.processByteBuffer(firstArg, startPos, readResult, encoding, cfg)
+                // Per official Android AudioRecord.read(ByteBuffer, int) docs:
+                // reads write starting at position() and may NOT advance position()!
+                // We captured exact pre-read position in beforeHookedMethod.
+                session.processByteBuffer(firstArg, offset, readResult, encoding, cfg)
             }
         }
     } catch (t: Throwable) {
@@ -199,11 +205,18 @@ private fun handleAudioRecordRead(param: XC_MethodHook.MethodHookParam) {
     }
 }
 
+private const val EXTRA_BB_START_POS = "vf_bb_start_pos"
+
 fun hookAudioRecord(lpparam: XC_LoadPackage.LoadPackageParam) {
     try {
         val audioRecordCls = XposedHelpers.findClass("android.media.AudioRecord", lpparam.classLoader)
 
         val readHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val bb = param.args?.firstOrNull() as? ByteBuffer ?: return
+                param.setObjectExtra(EXTRA_BB_START_POS, bb.position())
+            }
+
             override fun afterHookedMethod(param: MethodHookParam) {
                 handleAudioRecordRead(param)
             }

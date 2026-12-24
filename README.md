@@ -15,7 +15,7 @@
 - **واجهة Obsidian Studio (Jetpack Compose):**
   - مؤشرات حالة حية لطبقات **LSPosed** و**Zygisk** و**Zero-Leak**.
   - **تجربة الصوت مباشرة (Live Mic Preview)** مع موجة صوتية متحركة قبل الدخول للمكالمة.
-  - دعم أندرويد **8.0 إلى 16 (API 26–36)**.
+  - دعم أندرويد **7.0 إلى 16 (API 24–36)** مع محاذاة **16 KB ELF Page Size** الإلزامية لأندرويد 15/16.
 
 ## البناء والتثبيت
 1. يقوم **GitHub Actions** (`.github/workflows/build.yml`) ببناء:

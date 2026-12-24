@@ -33,7 +33,7 @@ android {
 
     defaultConfig {
         applicationId = "me.express016.audioeffectbroadcasterxposed"
-        minSdk = 26
+        minSdk = 24
         targetSdk = 36
         versionCode = 30
         versionName = "3.0.0"

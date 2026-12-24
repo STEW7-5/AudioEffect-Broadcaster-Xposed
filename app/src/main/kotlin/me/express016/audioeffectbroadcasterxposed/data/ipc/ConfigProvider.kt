@@ -28,7 +28,7 @@ class ConfigProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         if (method != METHOD_GET_CONFIG) return null
         val ctx = context ?: return null
-        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = me.express016.audioeffectbroadcasterxposed.MainActivity.openModulePrefs(ctx)
         val settings = AppSettingsManagerImpl(prefs)
         val cfg = settings.getVoiceConfig()
         val targets = settings.getMicTargetApps()
