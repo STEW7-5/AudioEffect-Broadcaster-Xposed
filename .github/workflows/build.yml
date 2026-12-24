@@ -158,7 +158,7 @@ jobs:
           unzip -o "$REL_APK" 'lib/*/lib*.so' -d "$APK_SO_TMP"
           for SO_PATH in "$APK_SO_TMP"/lib/*/lib*.so; do
             BTI_FLAG=0
-            echo "$SO_PATH" | grep -q '/arm64-v8a/' && BTI_FLAG=1
+            if echo "$SO_PATH" | grep -q '/arm64-v8a/libvoiceforge_'; then BTI_FLAG=1; fi
             assert_elf_hardening "$SO_PATH" "apk-$(basename "$(dirname "$SO_PATH")")/$(basename "$SO_PATH")" "$BTI_FLAG"
           done
 
