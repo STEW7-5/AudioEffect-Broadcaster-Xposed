@@ -9,13 +9,10 @@ data class VoiceConfig(
     val enabled: Boolean = false,
     val zeroLeak: Boolean = true,
     val muteMic: Boolean = false,
-    val blockMediaRecorder: Boolean = false,
     val bandpassEnabled: Boolean = false,
     val whisperEnabled: Boolean = false,
     val subOctaveEnabled: Boolean = false,
     val vocalPolishEnabled: Boolean = true,
-    val micHookEnabled: Boolean = true,
-    val playbackHookEnabled: Boolean = true,
     val preset: VoicePreset = VoicePreset.FEMALE,
     val sequence: Int = 1,
 
@@ -131,13 +128,10 @@ data class VoiceConfig(
         obj.put("enabled", enabled)
         obj.put("zeroLeak", zeroLeak)
         obj.put("muteMic", muteMic)
-        obj.put("blockMediaRecorder", blockMediaRecorder)
         obj.put("bandpassEnabled", bandpassEnabled)
         obj.put("whisperEnabled", whisperEnabled)
         obj.put("subOctaveEnabled", subOctaveEnabled)
         obj.put("vocalPolishEnabled", vocalPolishEnabled)
-        obj.put("micHookEnabled", micHookEnabled)
-        obj.put("playbackHookEnabled", playbackHookEnabled)
         obj.put("preset", preset.id)
         obj.put("sequence", sequence)
         obj.put("pitchSemitones", pitchSemitones.toDouble())
@@ -508,17 +502,14 @@ data class VoiceConfig(
                 val eq = List(5) { idx ->
                     if (eqArr != null && idx < eqArr.length()) eqArr.optDouble(idx, 0.0).toFloat() else 0f
                 }
-                VoiceConfig(
+                val parsed = VoiceConfig(
                     enabled = obj.optBoolean("enabled", false),
                     zeroLeak = obj.optBoolean("zeroLeak", true),
                     muteMic = obj.optBoolean("muteMic", false),
-                    blockMediaRecorder = obj.optBoolean("blockMediaRecorder", false),
                     bandpassEnabled = obj.optBoolean("bandpassEnabled", false),
                     whisperEnabled = obj.optBoolean("whisperEnabled", false),
                     subOctaveEnabled = obj.optBoolean("subOctaveEnabled", false),
                     vocalPolishEnabled = obj.optBoolean("vocalPolishEnabled", true),
-                    micHookEnabled = obj.optBoolean("micHookEnabled", true),
-                    playbackHookEnabled = obj.optBoolean("playbackHookEnabled", true),
                     preset = VoicePreset.fromId(obj.optInt("preset", VoicePreset.FEMALE.id)),
                     sequence = obj.optInt("sequence", 1),
                     pitchSemitones = obj.optDouble("pitchSemitones", 8.3).toFloat(),
@@ -549,6 +540,7 @@ data class VoiceConfig(
                     deEssAmount = obj.optDouble("deEssAmount", 0.88).toFloat(),
                     hissCutAmount = obj.optDouble("hissCutAmount", 0.80).toFloat()
                 )
+                if (isValidPacket(parsed.toPacketBytes())) parsed else VoiceConfig()
             } catch (_: Throwable) {
                 VoiceConfig()
             }

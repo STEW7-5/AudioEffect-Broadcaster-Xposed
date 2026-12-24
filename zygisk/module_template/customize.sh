@@ -3,11 +3,24 @@ ui_print "****************************************"
 ui_print " VoiceForge Native Mic Engine (Zygisk) "
 ui_print "****************************************"
 
+case "$ARCH" in
+  arm64|arm|x64) ;;
+  *) abort "! Unsupported architecture: $ARCH (supported: arm64, arm, x64)" ;;
+esac
+
 if [ "$KSU" = "true" ] || [ "$APATCH" = "true" ]; then
-  if [ ! -d /data/adb/modules/zygisksu ] && [ ! -d /data/adb/modules/rezygisk ]; then
-    ui_print "! Warning: ZygiskNext / ReZygisk not detected!"
-    ui_print "! Install ZygiskNext or ReZygisk so VoiceForge can load."
+  ZYGISK_OK=0
+  for ZDIR in /data/adb/modules/zygisksu /data/adb/modules/rezygisk; do
+    if [ -d "$ZDIR" ] && [ ! -f "$ZDIR/disable" ] && [ ! -f "$ZDIR/remove" ]; then
+      ZYGISK_OK=1
+    fi
+  done
+  if [ "$ZYGISK_OK" -eq 0 ]; then
+    ui_print "! Warning: Active ZygiskNext / ReZygisk not detected!"
+    ui_print "! Enable ZygiskNext or ReZygisk so VoiceForge can load."
   fi
+elif [ "${ZYGISK_ENABLED:-1}" = "0" ]; then
+  ui_print "! Warning: Magisk Zygisk is disabled in settings!"
 fi
 
 ui_print "- Preparing /data/adb/voiceforge directory..."
@@ -27,6 +40,9 @@ us.zoom.videomeetings
 com.facebook.orca
 com.snapchat.android
 com.instagram.android
+com.zhiliaoapp.musically
+com.skype.raider
+com.viber.voip
 EOF
 fi
 chown 0:0 /data/adb/voiceforge/targets.txt

@@ -7,6 +7,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -372,6 +373,11 @@ class KotlinDspEngine {
         var x = if (polish) s.rumbleHp.process(safeIn) else safeIn
         val sr = sampleRate.toFloat()
 
+        // 0b. Pre-pitch 9.4kHz hiss notch (>=24kHz) so mic self-noise peak is cut BEFORE pitch-shifting
+        if (config.hissCutAmount > 0.03f && sampleRate >= 24000 && !config.whisperEnabled) {
+            x = s.hissNotch9k.process(x)
+        }
+
         // 1. Pre-FX envelope (noise gate)
         val a = abs(x)
         s.env += (if (a > s.env) envAtk else envRel) * (a - s.env)
@@ -382,6 +388,7 @@ class KotlinDspEngine {
             val thresh = 10f.pow(clampFinite(config.noiseGateDb, -80f, 0f) * 0.05f)
             val target = if (s.env >= thresh) 1f else 0f
             s.gateGain += (if (target > s.gateGain) gateAtk else gateRel) * (target - s.gateGain)
+            if (s.gateGain < 1e-18f) s.gateGain = 0f
             x *= s.gateGain
         }
 
@@ -459,18 +466,20 @@ class KotlinDspEngine {
 
         // 7. Ring modulator (Robot / Alien)
         if (config.robotFreqHz > 5f && config.robotMix > 0.01f) {
+            val modFreq = clampFinite(config.robotFreqHz, 20f, (sr * 0.45f).coerceAtMost(400f))
             val mod = sin((2.0 * PI * s.robotPhase).toFloat())
-            s.robotPhase += config.robotFreqHz / sr
-            if (s.robotPhase >= 1f) s.robotPhase -= 1f
+            s.robotPhase += modFreq / sr
+            s.robotPhase -= floor(s.robotPhase)
             val mix = clampFinite(config.robotMix, 0f, 1f)
             x = x * (1f - mix) + (x * mod * 1.25f) * mix
         }
 
         // 8. Tremolo
         if (config.tremoloRateHz > 0.2f && config.tremoloDepth > 0.01f) {
+            val tremFreq = clampFinite(config.tremoloRateHz, 0.2f, 30f)
             val lfo = 0.5f * (1f + sin((2.0 * PI * s.tremPhase).toFloat()))
-            s.tremPhase += config.tremoloRateHz / sr
-            if (s.tremPhase >= 1f) s.tremPhase -= 1f
+            s.tremPhase += tremFreq / sr
+            s.tremPhase -= floor(s.tremPhase)
             x *= (1f - clampFinite(config.tremoloDepth, 0f, 1f) * (1f - lfo))
         }
 
@@ -482,13 +491,15 @@ class KotlinDspEngine {
 
         // 10. Bitcrush / Lo-Fi
         if (config.bitcrushBits < 15.5f || config.bitcrushDownsample > 1.5f) {
-            val ds = config.bitcrushDownsample.toInt().coerceAtLeast(1)
+            val ds = clampFinite(config.bitcrushDownsample, 1f, 16f).toInt()
             if (++s.holdCounter >= ds) {
                 s.holdCounter = 0
                 val safeX = if (x.isFinite()) x else 0f
                 val steps = 2f.pow(clampFinite(config.bitcrushBits, 3f, 16f) - 1f)
                 if (steps.isFinite() && steps > 0f) {
                     s.holdSample = (safeX * steps).roundToInt() / steps
+                } else {
+                    s.holdSample = 0f
                 }
             }
             x = s.holdSample
@@ -532,9 +543,8 @@ class KotlinDspEngine {
             x -= sb * (1f - s.deEssGain)
         }
 
-        // 14. Calibrated 9.4kHz hiss notch + Nyquist-scaled Anti-fizz hiss ceiling
+        // 14. Nyquist-scaled Anti-fizz hiss ceiling (9.4kHz notch runs pre-pitch!)
         if (config.hissCutAmount > 0.03f && !config.whisperEnabled) {
-            if (sampleRate >= 24000) x = s.hissNotch9k.process(x)
             x = s.hissLowPass.process(x)
         }
 
@@ -556,7 +566,8 @@ class KotlinDspEngine {
         if (config.echoDelayMs > 10f && config.echoMix > 0.01f && s.echoBuf.isNotEmpty()) {
             val delaySamples = clampFinite(config.echoDelayMs * sr * 0.001f, 16f, (s.echoBuf.size - 2).toFloat())
             val delayed = readLinear(s.echoBuf, s.echoWriteIdx - delaySamples)
-            s.echoBuf[s.echoWriteIdx] = softLimit(x + delayed * clampFinite(config.echoFeedback, 0f, 0.78f))
+            val fbVal = softLimit(x + delayed * clampFinite(config.echoFeedback, 0f, 0.78f))
+            s.echoBuf[s.echoWriteIdx] = if (abs(fbVal) < 1e-18f) 0f else fbVal
             val mix = clampFinite(config.echoMix, 0f, 1f)
             x = x * (1f - mix * 0.25f) + delayed * mix
             if (++s.echoWriteIdx >= s.echoBuf.size) s.echoWriteIdx = 0
@@ -602,8 +613,9 @@ class KotlinDspEngine {
                 if (c >= useCh) { data[idx] = 0; continue }
                 val input = data[idx] / 32768f
                 val out = processSample(c, input)
-                val mixed = (out * wet + lastAlignedDry * dry).coerceIn(-1f, 1f)
-                data[idx] = (if (mixed.isFinite()) (mixed * 32767f).roundToInt() else 0).toShort()
+                val rawMixed = out * wet + lastAlignedDry * dry
+                val mixed = if (rawMixed.isFinite()) rawMixed.coerceIn(-1f, 1f) else 0f
+                data[idx] = (mixed * 32767f).roundToInt().toShort()
             }
         }
     }
@@ -631,8 +643,9 @@ class KotlinDspEngine {
                 val hi = data[i + 1].toInt() shl 8
                 val input = (hi or lo).toShort() / 32768f
                 val out = processSample(c, input)
-                val mixed = (out * wet + lastAlignedDry * dry).coerceIn(-1f, 1f)
-                val s = if (mixed.isFinite()) (mixed * 32767f).roundToInt() else 0
+                val rawMixed = out * wet + lastAlignedDry * dry
+                val mixed = if (rawMixed.isFinite()) rawMixed.coerceIn(-1f, 1f) else 0f
+                val s = (mixed * 32767f).roundToInt()
                 data[i] = (s and 0xFF).toByte()
                 data[i + 1] = ((s shr 8) and 0xFF).toByte()
             }
@@ -720,8 +733,9 @@ class KotlinDspEngine {
                         if (c >= useCh) { buffer.put(i, 128.toByte()); continue }
                         val input = ((buffer.get(i).toInt() and 0xFF) - 128) / 128f
                         val out = processSample(c, input)
-                        val mixed = (out * wet + lastAlignedDry * dry).coerceIn(-1f, 1f)
-                        val v = if (mixed.isFinite()) (mixed * 127f + 128f).roundToInt().coerceIn(0, 255) else 128
+                        val rawMixed = out * wet + lastAlignedDry * dry
+                        val mixed = if (rawMixed.isFinite()) rawMixed.coerceIn(-1f, 1f) else 0f
+                        val v = (mixed * 127f + 128f).roundToInt().coerceIn(0, 255)
                         buffer.put(i, v.toByte())
                     }
                 }
@@ -736,8 +750,9 @@ class KotlinDspEngine {
                         val hi = buffer.get(i + 1).toInt() shl 8
                         val input = (hi or lo).toShort() / 32768f
                         val out = processSample(c, input)
-                        val mixed = (out * wet + lastAlignedDry * dry).coerceIn(-1f, 1f)
-                        val s = if (mixed.isFinite()) (mixed * 32767f).roundToInt() else 0
+                        val rawMixed = out * wet + lastAlignedDry * dry
+                        val mixed = if (rawMixed.isFinite()) rawMixed.coerceIn(-1f, 1f) else 0f
+                        val s = (mixed * 32767f).roundToInt()
                         buffer.put(i, (s and 0xFF).toByte())
                         buffer.put(i + 1, ((s shr 8) and 0xFF).toByte())
                     }

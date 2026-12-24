@@ -253,16 +253,22 @@ inline void publishActiveConfig(const VoiceConfigPacket& pkt) {
     g_activeConfigIdx.store(nextIdx, std::memory_order_release);
 }
 
-// Lock-free, syscall-free seqlock read straight from sealed shared memfd RAM page
+// Lock-free, syscall-free word-atomic seqlock read from sealed shared memfd RAM page
 inline VoiceConfigPacket readActiveConfig() {
     SharedConfigPage* sh = g_sharedCfg;
     if (sh != nullptr) {
+        static_assert(sizeof(VoiceConfigPacket) % sizeof(uint32_t) == 0, "packet size must be multiple of 4");
+        constexpr size_t kWords = sizeof(VoiceConfigPacket) / sizeof(uint32_t);
         for (int tries = 0; tries < 4; ++tries) {
             uint32_t s1 = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
             if ((s1 & 1u) != 0u) continue;
             uint32_t mg = __atomic_load_n(&sh->magic, __ATOMIC_RELAXED);
             VoiceConfigPacket copy{};
-            std::memcpy(&copy, &sh->packet, sizeof(copy));
+            auto* dst = reinterpret_cast<uint32_t*>(&copy);
+            const auto* src = reinterpret_cast<const uint32_t*>(&sh->packet);
+            for (size_t i = 0; i < kWords; ++i) {
+                dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+            }
             std::atomic_thread_fence(std::memory_order_acquire);
             uint32_t s2 = __atomic_load_n(&sh->seq, __ATOMIC_RELAXED);
             if (s1 == s2 && mg == kSharedMagic && isConfigValid(copy)) {
@@ -305,14 +311,8 @@ inline void zeroTrailingBytes(uint8_t* base, size_t totalBytes, size_t processed
     }
 }
 
-// Preserves thread-local dlerror() across internal dlsym/dlopen calls
+// Clears internal dlerror() side effects without unnecessary heap allocation
 struct DlErrorGuard {
-    std::string saved;
-    bool hasError = false;
-    DlErrorGuard() {
-        const char* e = dlerror();
-        if (e) { saved = e; hasError = true; }
-    }
     ~DlErrorGuard() { (void)dlerror(); }
 };
 
@@ -339,24 +339,47 @@ int queryActualPageProt(uintptr_t pageStart) {
     return found;
 }
 
-bool patchProtectedPointer(const void* addr, size_t len, bool restore, int* savedProtOut = nullptr) {
-    long pageSize = sysconf(_SC_PAGESIZE);
-    if (pageSize <= 0) pageSize = 4096;
-    uintptr_t mask = static_cast<uintptr_t>(pageSize) - 1u;
-    uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~mask;
-    uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + len + mask) & ~mask;
+struct PageProtGuard {
+    static constexpr size_t kMaxPages = 4;
+    uintptr_t starts[kMaxPages]{};
+    int origProts[kMaxPages]{};
+    size_t count = 0;
+    size_t pageSize = 4096;
+    bool ok = false;
 
-    if (!restore) {
-        int cur = queryActualPageProt(start);
-        if (savedProtOut) *savedProtOut = cur;
-        if (cur >= 0 && (cur & PROT_WRITE) != 0) return true; // already writable
-        return mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE) == 0;
-    } else {
-        int target = savedProtOut ? *savedProtOut : PROT_READ;
-        if (target < 0 || (target & PROT_WRITE) != 0) return true;
-        return mprotect(reinterpret_cast<void*>(start), end - start, target) == 0;
+    PageProtGuard(const void* addr, size_t len) {
+        long ps = sysconf(_SC_PAGESIZE);
+        pageSize = (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+        uintptr_t mask = static_cast<uintptr_t>(pageSize) - 1u;
+        uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~mask;
+        uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + len + mask) & ~mask;
+        for (uintptr_t p = start; p < end; p += pageSize) {
+            if (count >= kMaxPages) return;
+            int cur = queryActualPageProt(p);
+            starts[count] = p;
+            origProts[count] = cur;
+            if (cur >= 0 && (cur & PROT_WRITE) == 0) {
+                if (mprotect(reinterpret_cast<void*>(p), pageSize, PROT_READ | PROT_WRITE) != 0) {
+                    restore();
+                    return;
+                }
+            }
+            ++count;
+        }
+        ok = true;
     }
-}
+
+    void restore() {
+        for (size_t i = 0; i < count; ++i) {
+            if (origProts[i] >= 0 && (origProts[i] & PROT_WRITE) == 0) {
+                (void)mprotect(reinterpret_cast<void*>(starts[i]), pageSize, origProts[i]);
+            }
+        }
+        count = 0;
+    }
+
+    ~PageProtGuard() { restore(); }
+};
 
 void resolveLoaderSymbolsOnce() {
     static std::once_flag once;
@@ -528,15 +551,17 @@ bool ensureAudioRecordGetterCache(JNIEnv* env, jobject thiz) {
     return true;
 }
 
-jint getRecordKey(JNIEnv* env, jobject thiz) {
-    if (!thiz || env->ExceptionCheck()) return 0;
-    if (!ensureSystemHashCache(env)) return 0;
+bool getRecordKey(JNIEnv* env, jobject thiz, jint& keyOut) {
+    keyOut = 0;
+    if (!thiz || env->ExceptionCheck()) return false;
+    if (!ensureSystemHashCache(env)) return false;
     jint key = env->CallStaticIntMethod(g_systemClass, g_midIdentityHash, thiz);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        return 0;
+        return false;
     }
-    return key;
+    keyOut = key;
+    return true;
 }
 
 void pruneDeadJavaRecordsLocked(JNIEnv* env) {
@@ -556,8 +581,8 @@ void pruneDeadJavaRecordsLocked(JNIEnv* env) {
 }
 
 std::shared_ptr<JavaRecordSession> getOrCreateJavaSession(JNIEnv* env, jobject thiz) {
-    jint key = getRecordKey(env, thiz);
-    if (key == 0) return nullptr;
+    jint key = 0;
+    if (!getRecordKey(env, thiz, key)) return nullptr;
 
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -608,8 +633,8 @@ std::shared_ptr<JavaRecordSession> getOrCreateJavaSession(JNIEnv* env, jobject t
 }
 
 void removeJavaSession(JNIEnv* env, jobject thiz) {
-    jint key = getRecordKey(env, thiz);
-    if (key == 0) return;
+    jint key = 0;
+    if (!getRecordKey(env, thiz, key)) return;
     std::lock_guard<std::mutex> lock(g_stateMutex);
     auto mapIt = g_javaRecords.find(key);
     if (mapIt == g_javaRecords.end()) return;
@@ -1233,22 +1258,21 @@ SLresult hooked_SlClear(SLAndroidSimpleBufferQueueItf self) {
 
 void hooked_SlRecorderDestroy(SLObjectItf self) {
     void (*origDestroy)(SLObjectItf) = nullptr;
+    std::shared_ptr<SlRecorderState> kept;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
         origDestroy = g_origRecorderObjVtable.Destroy;
-    }
-    if (origDestroy) origDestroy(self);
-
-    std::lock_guard<std::mutex> lock(g_stateMutex);
-    auto it = g_slRecorderObjs.find(self);
-    if (it != g_slRecorderObjs.end()) {
-        std::shared_ptr<SlRecorderState> target = it->second;
-        g_slRecorderObjs.erase(it);
-        for (auto qit = g_slQueues.begin(); qit != g_slQueues.end(); ) {
-            if (qit->second == target) qit = g_slQueues.erase(qit);
-            else ++qit;
+        auto it = g_slRecorderObjs.find(self);
+        if (it != g_slRecorderObjs.end()) {
+            kept = it->second;
+            g_slRecorderObjs.erase(it);
+            for (auto qit = g_slQueues.begin(); qit != g_slQueues.end(); ) {
+                if (qit->second == kept) qit = g_slQueues.erase(qit);
+                else ++qit;
+            }
         }
     }
+    if (origDestroy) origDestroy(self);
 }
 
 SLresult hooked_SlRecorderGetInterface(SLObjectItf self, const SLInterfaceID iid, void* pInterface) {
@@ -1275,10 +1299,9 @@ SLresult hooked_SlRecorderGetInterface(SLObjectItf self, const SLInterfaceID iid
                 st->patchedVtable.RegisterCallback = hooked_SlRegisterCallback;
                 st->patchedVtable.Clear = hooked_SlClear;
                 auto* mutableSlot = const_cast<const SLAndroidSimpleBufferQueueItf_**>(bq);
-                int savedProt = -1;
-                if (patchProtectedPointer(mutableSlot, sizeof(void*), false, &savedProt)) {
+                PageProtGuard guard(mutableSlot, sizeof(void*));
+                if (guard.ok) {
                     __atomic_store_n(mutableSlot, &st->patchedVtable, __ATOMIC_RELEASE);
-                    patchProtectedPointer(mutableSlot, sizeof(void*), true, &savedProt);
                     g_slQueues[bq] = st;
                 }
             }
@@ -1339,14 +1362,13 @@ SLresult hooked_SlCreateAudioRecorder(
         if (!g_recorderObjPatched.load(std::memory_order_acquire) && **pRecorder) {
             auto* vtbl = const_cast<SLObjectItf_*>(**pRecorder);
             SLObjectItf_ snapshot = *vtbl;
-            int savedProt = -1;
-            if (patchProtectedPointer(vtbl, sizeof(SLObjectItf_), false, &savedProt)) {
+            PageProtGuard guard(vtbl, sizeof(SLObjectItf_));
+            if (guard.ok) {
                 g_origRecorderObjVtable = snapshot;
                 if (vtbl->GetInterface != hooked_SlRecorderGetInterface)
-                    vtbl->GetInterface = hooked_SlRecorderGetInterface;
+                    __atomic_store_n(&vtbl->GetInterface, hooked_SlRecorderGetInterface, __ATOMIC_RELEASE);
                 if (vtbl->Destroy != hooked_SlRecorderDestroy)
-                    vtbl->Destroy = hooked_SlRecorderDestroy;
-                patchProtectedPointer(vtbl, sizeof(SLObjectItf_), true, &savedProt);
+                    __atomic_store_n(&vtbl->Destroy, hooked_SlRecorderDestroy, __ATOMIC_RELEASE);
                 g_recorderObjPatched.store(true, std::memory_order_release);
             }
         }
@@ -1371,11 +1393,10 @@ SLresult hooked_SlEngineGetInterface(SLObjectItf self, const SLInterfaceID iid, 
             if (!g_enginePatched.load(std::memory_order_acquire)) {
                 auto* vtbl = const_cast<SLEngineItf_*>(**out);
                 SLEngineItf_ snapshot = *vtbl;
-                int savedProt = -1;
-                if (patchProtectedPointer(vtbl, sizeof(SLEngineItf_), false, &savedProt)) {
+                PageProtGuard guard(vtbl, sizeof(SLEngineItf_));
+                if (guard.ok) {
                     g_origEngineVtable = snapshot;
-                    vtbl->CreateAudioRecorder = hooked_SlCreateAudioRecorder;
-                    patchProtectedPointer(vtbl, sizeof(SLEngineItf_), true, &savedProt);
+                    __atomic_store_n(&vtbl->CreateAudioRecorder, hooked_SlCreateAudioRecorder, __ATOMIC_RELEASE);
                     g_enginePatched.store(true, std::memory_order_release);
                 }
             }
@@ -1410,11 +1431,10 @@ SLresult hooked_slCreateEngine(
         if (!g_engineObjPatched.load(std::memory_order_acquire)) {
             auto* vtbl = const_cast<SLObjectItf_*>(**pEngine);
             SLObjectItf_ snapshot = *vtbl;
-            int savedProt = -1;
-            if (patchProtectedPointer(vtbl, sizeof(SLObjectItf_), false, &savedProt)) {
+            PageProtGuard guard(vtbl, sizeof(SLObjectItf_));
+            if (guard.ok) {
                 g_origEngineObjVtable = snapshot;
-                vtbl->GetInterface = hooked_SlEngineGetInterface;
-                patchProtectedPointer(vtbl, sizeof(SLObjectItf_), true, &savedProt);
+                __atomic_store_n(&vtbl->GetInterface, hooked_SlEngineGetInterface, __ATOMIC_RELEASE);
                 g_engineObjPatched.store(true, std::memory_order_release);
             }
         }
@@ -1428,32 +1448,41 @@ SLresult hooked_slCreateEngine(
 __attribute__((noinline))
 void* hooked_dlsym(void* handle, const char* symbol) {
     const void* caller = __builtin_extract_return_addr(__builtin_return_address(0));
-    if (symbol) {
-        bool isAAudio = (handle == nullptr || handle == RTLD_DEFAULT || handle == RTLD_NEXT ||
-                         handle == g_aaudioLibHandle.load(std::memory_order_acquire));
-        bool isOpenSL = (handle == nullptr || handle == RTLD_DEFAULT || handle == RTLD_NEXT ||
-                         handle == g_openslLibHandle.load(std::memory_order_acquire));
-        if (isAAudio) {
-            if (std::strcmp(symbol, "AAudioStream_read") == 0) {
-                resolveAAudioSymbols();
-                return reinterpret_cast<void*>(hooked_AAudioStream_read);
-            }
-            if (std::strcmp(symbol, "AAudioStreamBuilder_setDataCallback") == 0) {
-                resolveAAudioSymbols();
-                return reinterpret_cast<void*>(hooked_AAudioStreamBuilder_setDataCallback);
-            }
-            if (std::strcmp(symbol, "AAudioStream_close") == 0) {
-                resolveAAudioSymbols();
-                return reinterpret_cast<void*>(hooked_AAudioStream_close);
-            }
+    auto ld = loader_dlsym.load(std::memory_order_acquire);
+    void* real = ld ? ld(handle, symbol, caller) : orig_dlsym.load(std::memory_order_acquire)(handle, symbol);
+    if (!real || !symbol) return real;
+
+    bool isAAudio = (handle == nullptr || handle == RTLD_DEFAULT || handle == RTLD_NEXT ||
+                     handle == g_aaudioLibHandle.load(std::memory_order_acquire));
+    bool isOpenSL = (handle == nullptr || handle == RTLD_DEFAULT || handle == RTLD_NEXT ||
+                     handle == g_openslLibHandle.load(std::memory_order_acquire));
+    if (isAAudio) {
+        if (std::strcmp(symbol, "AAudioStream_read") == 0) {
+            if (!orig_AAudio_read.load(std::memory_order_acquire))
+                orig_AAudio_read.store(reinterpret_cast<Fn_AAudio_read>(real), std::memory_order_release);
+            resolveAAudioSymbols();
+            return reinterpret_cast<void*>(hooked_AAudioStream_read);
         }
-        if (isOpenSL && std::strcmp(symbol, "slCreateEngine") == 0) {
-            refreshOpenSLHandle();
-            return reinterpret_cast<void*>(hooked_slCreateEngine);
+        if (std::strcmp(symbol, "AAudioStreamBuilder_setDataCallback") == 0) {
+            if (!orig_AAudioBuilder_setDataCallback.load(std::memory_order_acquire))
+                orig_AAudioBuilder_setDataCallback.store(reinterpret_cast<Fn_AAudioBuilder_setDataCallback>(real), std::memory_order_release);
+            resolveAAudioSymbols();
+            return reinterpret_cast<void*>(hooked_AAudioStreamBuilder_setDataCallback);
+        }
+        if (std::strcmp(symbol, "AAudioStream_close") == 0) {
+            if (!orig_AAudio_close.load(std::memory_order_acquire))
+                orig_AAudio_close.store(reinterpret_cast<Fn_AAudio_close>(real), std::memory_order_release);
+            resolveAAudioSymbols();
+            return reinterpret_cast<void*>(hooked_AAudioStream_close);
         }
     }
-    auto ld = loader_dlsym.load(std::memory_order_acquire);
-    return ld ? ld(handle, symbol, caller) : orig_dlsym.load(std::memory_order_acquire)(handle, symbol);
+    if (isOpenSL && std::strcmp(symbol, "slCreateEngine") == 0) {
+        if (!orig_slCreateEngine.load(std::memory_order_acquire))
+            orig_slCreateEngine.store(reinterpret_cast<Fn_slCreateEngine>(real), std::memory_order_release);
+        refreshOpenSLHandle();
+        return reinterpret_cast<void*>(hooked_slCreateEngine);
+    }
+    return real;
 }
 
 void* hooked_dlopen(const char* filename, int flags);
@@ -1523,8 +1552,23 @@ void installAudioHooksLocked() {
     }
 }
 
+bool isRelevantLibraryLoad(const char* filename) {
+    if (!filename || filename[0] == '\0') return false;
+    return std::strstr(filename, "/data/") != nullptr ||
+           std::strstr(filename, "aaudio") != nullptr ||
+           std::strstr(filename, "OpenSL") != nullptr ||
+           std::strstr(filename, "webrtc") != nullptr ||
+           std::strstr(filename, "audio") != nullptr ||
+           std::strstr(filename, "voice") != nullptr ||
+           std::strchr(filename, '/') == nullptr;
+}
+
 void installAudioHooks() {
-    std::lock_guard<std::mutex> lock(g_hookMutex);
+    resolveLoaderSymbolsOnce();
+    resolveAAudioSymbols();
+    refreshOpenSLHandle();
+    std::unique_lock<std::mutex> lock(g_hookMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return; // avoid AB-BA deadlock with g_dl_mutex
     installAudioHooksLocked();
 }
 
@@ -1534,7 +1578,7 @@ void* hooked_dlopen(const char* filename, int flags) {
     const void* caller = __builtin_extract_return_addr(__builtin_return_address(0));
     auto ld = loader_dlopen.load(std::memory_order_acquire);
     void* handle = ld ? ld(filename, flags, caller) : orig_dlopen.load(std::memory_order_acquire)(filename, flags);
-    if (handle && !inHook) {
+    if (handle && !inHook && isRelevantLibraryLoad(filename)) {
         DlErrorGuard guard;
         inHook = true;
         installAudioHooks();
@@ -1550,7 +1594,7 @@ void* hooked_android_dlopen_ext(const char* filename, int flags, const void* ext
     auto ld = loader_android_dlopen_ext.load(std::memory_order_acquire);
     void* handle = ld ? ld(filename, flags, extinfo, caller)
                       : orig_android_dlopen_ext.load(std::memory_order_acquire)(filename, flags, extinfo);
-    if (handle && !inHook) {
+    if (handle && !inHook && isRelevantLibraryLoad(filename)) {
         DlErrorGuard guard;
         inHook = true;
         installAudioHooks();
@@ -1674,8 +1718,9 @@ int g_companionMemfdRo = -1;
 SharedConfigPage* g_companionPage = nullptr;
 VoiceConfigPacket g_lastCompanionPkt{};
 bool g_hasCompanionPkt = false;
+bool g_companionMemReady = false;
 std::mutex g_companionWriteMutex;
-std::once_flag g_companionInitOnce;
+std::mutex g_companionInitMutex;
 
 bool loadRootConfigFile(VoiceConfigPacket& out, time_t* secOut = nullptr, long* nsecOut = nullptr, ino_t* inoOut = nullptr) {
     int fd = open(kConfigPathRoot, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -1706,15 +1751,22 @@ bool loadRootConfigFile(VoiceConfigPacket& out, time_t* secOut = nullptr, long* 
 
 void companionWritePacket(const VoiceConfigPacket& pkt) {
     if (!isConfigValid(pkt)) return;
+    static_assert(sizeof(VoiceConfigPacket) % sizeof(uint32_t) == 0, "packet size must be multiple of 4");
+    constexpr size_t kWords = sizeof(VoiceConfigPacket) / sizeof(uint32_t);
     std::lock_guard<std::mutex> lock(g_companionWriteMutex);
     if (!g_companionPage) return;
     if (g_hasCompanionPkt && std::memcmp(&g_lastCompanionPkt, &pkt, sizeof(pkt)) == 0) return;
 
     uint32_t s = __atomic_load_n(&g_companionPage->seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_companionPage->seq, s + 1u, __ATOMIC_RELAXED);
-    std::atomic_thread_fence(std::memory_order_release);
+    __atomic_store_n(&g_companionPage->seq, s + 1u, __ATOMIC_RELEASE);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     __atomic_store_n(&g_companionPage->magic, kSharedMagic, __ATOMIC_RELAXED);
-    std::memcpy(&g_companionPage->packet, &pkt, sizeof(pkt));
+    const auto* src = reinterpret_cast<const uint32_t*>(&pkt);
+    auto* dst = reinterpret_cast<uint32_t*>(&g_companionPage->packet);
+    for (size_t i = 0; i < kWords; ++i) {
+        __atomic_store_n(&dst[i], src[i], __ATOMIC_RELAXED);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
     __atomic_store_n(&g_companionPage->seq, s + 2u, __ATOMIC_RELEASE);
 
     g_lastCompanionPkt = pkt;
@@ -1722,62 +1774,76 @@ void companionWritePacket(const VoiceConfigPacket& pkt) {
 }
 
 void ensureCompanionSharedMem() {
-    std::call_once(g_companionInitOnce, []() {
-        int fd = static_cast<int>(syscall(SYS_memfd_create, "vf_cfg", MFD_CLOEXEC | MFD_ALLOW_SEALING));
-        if (fd < 0) {
-            LOGW("memfd_create failed: errno=%d", errno);
-            return;
-        }
-        if (ftruncate(fd, static_cast<off_t>(kSharedPageSize)) != 0) {
-            LOGW("ftruncate memfd failed: errno=%d", errno);
-            close(fd);
-            return;
-        }
-        if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) {
-            LOGW("F_ADD_SEALS failed: errno=%d (refusing to expose unsealed memfd)", errno);
-            close(fd);
-            return;
-        }
-        // Reopen as true VFS O_RDONLY fd so untrusted apps can NEVER write or mutate shared config!
-        std::string procPath = "/proc/self/fd/" + std::to_string(fd);
-        int roFd = open(procPath.c_str(), O_RDONLY | O_CLOEXEC);
-        if (roFd < 0) {
-            LOGW("open(%s, O_RDONLY) failed: errno=%d", procPath.c_str(), errno);
-            close(fd);
-            return;
-        }
+    std::lock_guard<std::mutex> initLock(g_companionInitMutex);
+    if (g_companionMemReady) return;
 
-        void* ptr = mmap(nullptr, kSharedPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (ptr == MAP_FAILED) {
-            LOGW("companion mmap failed: errno=%d", errno);
-            close(roFd);
-            close(fd);
-            return;
-        }
-        g_companionMemfdRw = fd;
-        g_companionMemfdRo = roFd;
-        g_companionPage = static_cast<SharedConfigPage*>(ptr);
-        __atomic_store_n(&g_companionPage->seq, 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_companionPage->magic, kSharedMagic, __ATOMIC_RELAXED);
-        companionWritePacket(makeDefaultConfig());
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "vf_cfg", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    if (fd < 0) {
+        LOGW("memfd_create failed: errno=%d", errno);
+        return;
+    }
+    if (ftruncate(fd, static_cast<off_t>(kSharedPageSize)) != 0) {
+        LOGW("ftruncate memfd failed: errno=%d", errno);
+        close(fd);
+        return;
+    }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) {
+        LOGW("F_ADD_SEALS failed: errno=%d (refusing to expose unsealed memfd)", errno);
+        close(fd);
+        return;
+    }
+    // Reopen as true VFS O_RDONLY fd so untrusted apps can NEVER write or mutate shared config!
+    std::string procPath = "/proc/self/fd/" + std::to_string(fd);
+    int roFd = open(procPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (roFd < 0) {
+        LOGW("open(%s, O_RDONLY) failed: errno=%d", procPath.c_str(), errno);
+        close(fd);
+        return;
+    }
 
-        // Watcher thread keeps sealed memfd RAM page live-synced with /data/adb/voiceforge/config.bin
-        std::thread([]() {
-            time_t lastSec = 0;
-            long lastNsec = 0;
-            ino_t lastIno = 0;
-            for (;;) {
-                VoiceConfigPacket loaded{};
-                if (loadRootConfigFile(loaded, &lastSec, &lastNsec, &lastIno)) {
-                    companionWritePacket(loaded);
-                }
-                usleep(200000);
+    void* ptr = mmap(nullptr, kSharedPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        LOGW("companion mmap failed: errno=%d", errno);
+        close(roFd);
+        close(fd);
+        return;
+    }
+    g_companionMemfdRw = fd;
+    g_companionMemfdRo = roFd;
+    g_companionPage = static_cast<SharedConfigPage*>(ptr);
+    __atomic_store_n(&g_companionPage->seq, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_companionPage->magic, kSharedMagic, __ATOMIC_RELAXED);
+    g_companionMemReady = true;
+    companionWritePacket(makeDefaultConfig());
+
+    // Watcher thread keeps sealed memfd RAM page live-synced with /data/adb/voiceforge/config.bin
+    std::thread([]() {
+        time_t lastSec = 0;
+        long lastNsec = 0;
+        ino_t lastIno = 0;
+        for (;;) {
+            VoiceConfigPacket loaded{};
+            if (loadRootConfigFile(loaded, &lastSec, &lastNsec, &lastIno)) {
+                companionWritePacket(loaded);
             }
-        }).detach();
-    });
+            usleep(200000);
+        }
+    }).detach();
+}
+
+bool isNeverTargetedPackage(const std::string& pkg) {
+    // Prevent double-processing VoiceForge's own preview engine & avoid hooking critical OS processes
+    return pkg == "me.express016.audioeffectbroadcasterxposed" ||
+           pkg == "com.android.systemui" ||
+           pkg == "com.android.shell" ||
+           pkg == "com.android.phone" ||
+           pkg == "me.weishu.kernelsu" ||
+           pkg == "com.topjohnwu.magisk" ||
+           pkg == "me.bmax.apatch";
 }
 
 bool isPackageTargetedByRoot(const std::string& pkg) {
+    if (isNeverTargetedPackage(pkg)) return false;
     int fd = open(kTargetsPathRoot, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st{};
@@ -1942,7 +2008,7 @@ public:
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
         if (!isTargeted_) return;
         const VoiceConfigPacket cfg = readActiveConfig();
-        LOGI("VoiceForge pure-Zygisk v3.2.1 active in %s (enabled=%d zeroLeak=%d liveMemfd=%d)",
+        LOGI("VoiceForge pure-Zygisk v3.3.1 active in %s (enabled=%d zeroLeak=%d liveMemfd=%d)",
              g_packageName.c_str(),
              (cfg.flags & kFlagEnabled) ? 1 : 0,
              (cfg.flags & kFlagZeroLeak) ? 1 : 0,

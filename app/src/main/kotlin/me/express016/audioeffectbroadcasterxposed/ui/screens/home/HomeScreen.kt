@@ -62,6 +62,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -130,10 +131,11 @@ fun HomeScreen(
     val previewLevel by viewModel.previewLevel.collectAsStateWithLifecycle()
     val previewError by viewModel.previewError.collectAsStateWithLifecycle()
 
-    var activeTab by remember { mutableStateOf(StudioTab.VOICES) }
-    var selectedCategory by remember { mutableStateOf(PresetCategory.ALL) }
-    var showEqAndFx by remember { mutableStateOf(false) }
-    var micPermissionDenied by remember { mutableStateOf(false) }
+    var activeTab by rememberSaveable { mutableStateOf(StudioTab.VOICES) }
+    var selectedCategory by rememberSaveable { mutableStateOf(PresetCategory.ALL) }
+    var showEqAndFx by rememberSaveable { mutableStateOf(false) }
+    var micPermissionDenied by rememberSaveable { mutableStateOf(false) }
+    var showHeadsetConfirm by rememberSaveable { mutableStateOf(false) }
 
     val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
     val micPermLauncher = rememberLauncherForActivityResult(
@@ -152,8 +154,6 @@ fun HomeScreen(
         }
     }
 
-    var showHeadsetConfirm by remember { mutableStateOf(false) }
-
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -163,6 +163,7 @@ fun HomeScreen(
                     context, Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 if (granted) micPermissionDenied = false
+                else if (micPermissionDenied) micPermissionDenied = true
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -176,8 +177,6 @@ fun HomeScreen(
         }
     }
 
-    @Suppress("UNUSED_EXPRESSION")
-    settingsLoaded
     Scaffold(
         containerColor = VfVoid,
         bottomBar = {
@@ -276,6 +275,8 @@ fun HomeScreen(
                             viewModel.stopPreview()
                         } else if (!granted) {
                             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else if (config.muteMic) {
+                            viewModel.showInfoMessage("الميكروفون مكتوم حالياً — ألغِ الكتم أولاً لتجربة صوتك")
                         } else if (!viewModel.hasHeadsetConnected()) {
                             showHeadsetConfirm = true
                         } else {
@@ -422,7 +423,7 @@ fun HomeScreen(
             ) {
                 when (viewModel.currentSheet) {
                     SheetType.MIC_TARGET_APPS -> MicAppsSheetContent(viewModel)
-                    else -> Unit
+                    SheetType.NONE -> Unit
                 }
             }
         }
@@ -440,25 +441,36 @@ private fun TopHeaderBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "VoiceForge",
-                    color = VfTextPrimary,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "v${BuildConfig.VERSION_NAME}",
-                    color = VfTextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+        Column(
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Text(
+                        text = "VoiceForge X",
+                        color = VfTextPrimary,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME}",
+                        color = VfTextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MiniDotStatus("Zygisk", zygiskStatus.moduleInstalled, VfViolet)
-                MiniDotStatus("مزامنة حيّة", zygiskStatus.lastSyncOk, VfEmerald)
+                MiniDotStatus("مزامنة حيّة", zygiskStatus.moduleInstalled && zygiskStatus.lastSyncOk, VfEmerald)
                 MiniDotStatus("الحماية", zeroLeak, VfCyan)
             }
         }
@@ -491,7 +503,7 @@ private fun MiniDotStatus(label: String, active: Boolean, activeColor: Color) {
                 .background(c)
         )
         Spacer(modifier = Modifier.width(4.dp))
-        Text(text = label, color = c, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        Text(text = label, color = c, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
     }
 }
 
@@ -547,7 +559,7 @@ private fun CompactHeroDeck(
                     )
                     Text(
                         text = when {
-                            config.muteMic -> "جميع التطبيقات تستقبل صمتاً الآن"
+                            config.muteMic -> "التطبيقات المستهدفة تستقبل صمتاً الآن"
                             config.enabled -> config.preset.shortDesc
                             else -> "فعّل المفتاح لبدء تعديل الصوت"
                         },
@@ -593,7 +605,9 @@ private fun CompactHeroDeck(
                     Text(
                         text = if (config.muteMic) "إلغاء الكتم" else "كتم فوري",
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -611,7 +625,9 @@ private fun CompactHeroDeck(
                     Text(
                         text = if (isPreviewRunning) "إيقاف التجربة" else "جرّب صوتك",
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -758,7 +774,9 @@ private fun SpaciousPresetsGrid(
                                     text = "\u2066${preset.tag}\u2069",
                                     color = accent.copy(alpha = 0.85f),
                                     fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                             Text(
@@ -1092,13 +1110,31 @@ private fun StudioSlider(
     onValueChange: (Float) -> Unit
 ) {
     var dragging by remember { mutableStateOf(false) }
-    var localValue by remember(value) { mutableFloatStateOf(value.coerceIn(range.start, range.endInclusive)) }
-    val displayVal = if (dragging) localValue else value.coerceIn(range.start, range.endInclusive)
+    var localValue by remember { mutableFloatStateOf(value.coerceIn(range.start, range.endInclusive)) }
+    val clamped = value.coerceIn(range.start, range.endInclusive)
+    if (!dragging && localValue != clamped) {
+        localValue = clamped
+    }
+    val displayVal = if (dragging) localValue else clamped
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, color = VfTextSecondary, fontSize = 12.sp)
-            Text("\u2066$valueText\u2069", color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text(
+                label,
+                color = VfTextSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+            )
+            Text(
+                "\u2066$valueText\u2069",
+                color = accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+            )
         }
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Slider(

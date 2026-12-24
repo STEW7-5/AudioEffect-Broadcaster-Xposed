@@ -24,8 +24,11 @@ inline bool isAligned(const void* ptr) {
 template <typename T, typename ProcessFn>
 inline void processUnalignedChunked(uint8_t* ptr, int frames, int channels, ProcessFn&& fn) {
     constexpr size_t kChunkSamples = 512;
+    if (!ptr || frames <= 0 || channels <= 0 || static_cast<size_t>(channels) > kChunkSamples) {
+        return;
+    }
     alignas(16) T stackBuf[kChunkSamples];
-    const size_t maxFramesPerChunk = std::max<size_t>(1, kChunkSamples / static_cast<size_t>(channels));
+    const size_t maxFramesPerChunk = kChunkSamples / static_cast<size_t>(channels);
     const size_t frameBytes = static_cast<size_t>(channels) * sizeof(T);
     int remaining = frames;
     uint8_t* cur = ptr;
@@ -39,6 +42,8 @@ inline void processUnalignedChunked(uint8_t* ptr, int frames, int channels, Proc
         remaining -= batch;
     }
 }
+
+constexpr jint kMaxSupportedChannels = 8;
 
 // Note: Caller (Kotlin VoicePreviewEngine) serializes access per native handle.
 } // namespace
@@ -92,7 +97,10 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeSetConfigByt
         env->ExceptionClear();
         return JNI_FALSE;
     }
-    if (!isConfigValid(pkt)) return JNI_FALSE;
+    if (!isConfigValid(pkt)) {
+        try { engine->setConfig(pkt); } catch (...) {} // fail-closed mute!
+        return JNI_FALSE;
+    }
 
     try {
         engine->setConfig(pkt);
@@ -122,7 +130,19 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessPcm16
     if (!ptr) return;
 
     try {
-        engine->processPcm16(reinterpret_cast<int16_t*>(ptr + offsetSamples), frameCount, channels);
+        if (channels > kMaxSupportedChannels) {
+            if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
+                std::memset(ptr + offsetSamples, 0, static_cast<size_t>(sampleCount) * sizeof(int16_t));
+            }
+        } else {
+            engine->processPcm16(reinterpret_cast<int16_t*>(ptr + offsetSamples), frameCount, channels);
+            if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
+                int used = frameCount * channels;
+                if (used < sampleCount) {
+                    std::memset(ptr + offsetSamples + used, 0, static_cast<size_t>(sampleCount - used) * sizeof(int16_t));
+                }
+            }
+        }
     } catch (...) {
         if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
             std::memset(ptr + offsetSamples, 0, static_cast<size_t>(sampleCount) * sizeof(int16_t));
@@ -152,11 +172,27 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessPcm16
 
     uint8_t* bytePtr = reinterpret_cast<uint8_t*>(ptr + offsetBytes);
     try {
-        if (isAligned<int16_t>(bytePtr)) {
+        if (channels > kMaxSupportedChannels) {
+            if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
+                std::memset(bytePtr, 0, static_cast<size_t>(sizeBytes));
+            }
+        } else if (isAligned<int16_t>(bytePtr)) {
             engine->processPcm16(reinterpret_cast<int16_t*>(bytePtr), frameCount, channels);
+            if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
+                size_t used = static_cast<size_t>(frameCount) * channels * sizeof(int16_t);
+                if (used < static_cast<size_t>(sizeBytes)) {
+                    std::memset(bytePtr + used, 0, static_cast<size_t>(sizeBytes) - used);
+                }
+            }
         } else {
             processUnalignedChunked<int16_t>(bytePtr, frameCount, channels,
                 [engine](int16_t* b, int f, int c) { engine->processPcm16(b, f, c); });
+            if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
+                size_t used = static_cast<size_t>(frameCount) * channels * sizeof(int16_t);
+                if (used < static_cast<size_t>(sizeBytes)) {
+                    std::memset(bytePtr + used, 0, static_cast<size_t>(sizeBytes) - used);
+                }
+            }
         }
     } catch (...) {
         if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
@@ -186,7 +222,19 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessFloat
     if (!ptr) return;
 
     try {
-        engine->processFloat32(ptr + offsetSamples, frameCount, channels);
+        if (channels > kMaxSupportedChannels) {
+            if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
+                std::memset(ptr + offsetSamples, 0, static_cast<size_t>(sampleCount) * sizeof(float));
+            }
+        } else {
+            engine->processFloat32(ptr + offsetSamples, frameCount, channels);
+            if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
+                int used = frameCount * channels;
+                if (used < sampleCount) {
+                    std::memset(ptr + offsetSamples + used, 0, static_cast<size_t>(sampleCount - used) * sizeof(float));
+                }
+            }
+        }
     } catch (...) {
         if ((engine->getConfig().flags & kFlagZeroLeak) != 0) {
             std::memset(ptr + offsetSamples, 0, static_cast<size_t>(sampleCount) * sizeof(float));
@@ -211,6 +259,10 @@ Java_me_express016_audioeffectbroadcasterxposed_dsp_NativeDsp_nativeProcessDirec
     const bool zeroLeak = (engine->getConfig().flags & kFlagZeroLeak) != 0;
 
     try {
+        if (channels > kMaxSupportedChannels) {
+            if (zeroLeak) std::memset(ptr, (encoding == 3) ? 128 : 0, static_cast<size_t>(sizeBytes));
+            return;
+        }
         // Android AudioFormat constants: PCM_16BIT=2, PCM_8BIT=3, PCM_FLOAT=4
         if (encoding == 4) {
             int frames = (sizeBytes / 4) / channels;

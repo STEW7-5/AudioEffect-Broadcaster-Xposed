@@ -18,6 +18,7 @@ jobs:
   build-android:
     name: Build VoiceForge APK & Zygisk Module
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -30,6 +31,17 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+
+      - name: Verify Version Consistency (App vs Zygisk Module)
+        run: |
+          set -euo pipefail
+          APP_VER="$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | cut -d'"' -f2)"
+          APP_CODE="$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | tr -dc '0-9')"
+          MOD_VER="$(grep '^version=' zygisk/module_template/module.prop | cut -d= -f2 | sed 's/^v//')"
+          MOD_CODE="$(grep '^versionCode=' zygisk/module_template/module.prop | cut -d= -f2 | tr -dc '0-9')"
+          echo "App: $APP_VER ($APP_CODE) | Module: $MOD_VER ($MOD_CODE)"
+          test "$APP_VER" = "$MOD_VER"
+          test "$APP_CODE" = "$MOD_CODE"
 
       - name: Install Android SDK 36, NDK 27 & CMake
         run: |
@@ -72,30 +84,41 @@ jobs:
           mkdir -p "$STAGE/zygisk"
           cp -r zygisk/module_template/* "$STAGE/"
 
-          # Normalize all module template permissions cleanly before zipping
+          # Normalize module template permissions cleanly before zipping
           find "$STAGE" -type d -exec chmod 755 {} +
           find "$STAGE" -type f -exec chmod 644 {} +
           chmod 755 "$STAGE/META-INF/com/google/android/update-binary"
           [ -f "$STAGE/customize.sh" ] && chmod 755 "$STAGE/customize.sh"
           [ -f "$STAGE/post-fs-data.sh" ] && chmod 755 "$STAGE/post-fs-data.sh"
-          [ -f "$STAGE/service.sh" ] && chmod 755 "$STAGE/service.sh"
 
-          assert_16kb_align() {
+          assert_elf_hardening() {
             local SO_FILE="$1"
             local LABEL="$2"
-            echo "=== LOAD segments ($LABEL) ==="
-            "$READELF_BIN" -lW "$SO_FILE" | grep -E 'LOAD|GNU_RELRO'
-            python3 - "$SO_FILE" "$READELF_BIN" <<'PYEOF'
+            local CHECK_BTI="$3"
+            echo "=== ELF check ($LABEL) ==="
+            "$READELF_BIN" -lW "$SO_FILE" | grep -E 'LOAD|GNU_RELRO|GNU_STACK'
+            python3 - "$SO_FILE" "$READELF_BIN" "$CHECK_BTI" <<'PYEOF'
           import subprocess, sys
-          so, readelf = sys.argv[1], sys.argv[2]
+          so, readelf, check_bti = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
           out = subprocess.check_output([readelf, "-lW", so], text=True)
-          loads = [line for line in out.splitlines() if line.strip().startswith("LOAD")]
+          loads = [l.strip() for l in out.splitlines() if l.strip().startswith("LOAD")]
           assert loads, f"No LOAD segments in {so}"
           for line in loads:
-              align_tok = line.strip().split()[-1]
-              align = int(align_tok, 16)
+              parts = line.split()
+              offset = int(parts[1], 16)
+              vaddr = int(parts[2], 16)
+              align = int(parts[-1], 16)
               assert align >= 0x4000, f"FAIL: {so} LOAD align {hex(align)} < 0x4000"
-          print(f"OK: {so} ({len(loads)} LOAD segments >= 16KB)")
+              assert (offset % 0x4000) == (vaddr % 0x4000), f"FAIL: {so} LOAD congruence {hex(offset)} vs {hex(vaddr)}"
+          assert any(l.strip().startswith("GNU_RELRO") for l in out.splitlines()), f"Missing GNU_RELRO in {so}"
+          dyn = subprocess.check_output([readelf, "-dW", so], text=True)
+          assert "BIND_NOW" in dyn, f"Missing BIND_NOW (full RELRO) in {so}"
+          stacks = [l.strip() for l in out.splitlines() if l.strip().startswith("GNU_STACK")]
+          assert stacks and "E" not in stacks[0].split()[6], f"Executable GNU_STACK in {so}: {stacks}"
+          if check_bti:
+              notes = subprocess.check_output([readelf, "-n", so], text=True)
+              assert "BTI" in notes or "PAC" in notes, f"Missing arm64 BTI/PAC property note in {so}"
+          print(f"OK: {so} ({len(loads)} LOAD >= 16KB, congruent, full RELRO, NX stack)")
           PYEOF
           }
 
@@ -111,29 +134,42 @@ jobs:
             "$CMAKE_BIN" --build "$OUT" -j"$(nproc)"
             SO="$OUT/libvoiceforge_zygisk.so"
 
-            # Verify mandatory Zygisk exports are visible
             "$NM_BIN" -D --defined-only "$SO" | grep -q ' T zygisk_module_entry$'
             "$NM_BIN" -D --defined-only "$SO" | grep -q ' T zygisk_companion_entry$'
-            # Assert 16 KB ELF LOAD alignment for Android 15/16
-            assert_16kb_align "$SO" "zygisk-$ABI"
+            BTI_FLAG=0
+            [ "$ABI" = "arm64-v8a" ] && BTI_FLAG=1
+            assert_elf_hardening "$SO" "zygisk-$ABI" "$BTI_FLAG"
 
             cp "$SO" "$STAGE/zygisk/${ABI}.so"
             chmod 644 "$STAGE/zygisk/${ABI}.so"
           done
 
-          # Verify APK native library 16 KB alignment & zipalign -P 16
+          # Verify APK zipalign -P 16, signature & all packaged .so libraries
           ZIPALIGN_BIN="$ANDROID_SDK_ROOT/build-tools/36.0.0/zipalign"
-          REL_APK="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          APKSIGNER_BIN="$ANDROID_SDK_ROOT/build-tools/36.0.0/apksigner"
+          REL_APKS=(app/build/outputs/apk/release/*.apk)
+          test "${#REL_APKS[@]}" -eq 1
+          REL_APK="${REL_APKS[0]}"
           "$ZIPALIGN_BIN" -c -P 16 4 "$REL_APK"
+          "$APKSIGNER_BIN" verify --print-certs "$REL_APK"
+
           APK_SO_TMP="$GITHUB_WORKSPACE/apk_so_check"
           rm -rf "$APK_SO_TMP" && mkdir -p "$APK_SO_TMP"
-          unzip -o "$REL_APK" 'lib/*/libvoiceforge_dsp.so' -d "$APK_SO_TMP"
-          for APK_ABI in arm64-v8a armeabi-v7a x86_64; do
-            assert_16kb_align "$APK_SO_TMP/lib/$APK_ABI/libvoiceforge_dsp.so" "apk-$APK_ABI"
+          unzip -o "$REL_APK" 'lib/*/lib*.so' -d "$APK_SO_TMP"
+          for SO_PATH in "$APK_SO_TMP"/lib/*/lib*.so; do
+            BTI_FLAG=0
+            echo "$SO_PATH" | grep -q '/arm64-v8a/' && BTI_FLAG=1
+            assert_elf_hardening "$SO_PATH" "apk-$(basename "$(dirname "$SO_PATH")")/$(basename "$SO_PATH")" "$BTI_FLAG"
           done
 
           (cd "$STAGE" && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
-          sha256sum "$GITHUB_WORKSPACE/$ZIP_NAME" "$REL_APK" > "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+          zip -T "$GITHUB_WORKSPACE/$ZIP_NAME"
+
+          # Generate portable basename SHA256SUMS.txt
+          SUM_DIR="$GITHUB_WORKSPACE/checksums_stage"
+          rm -rf "$SUM_DIR" && mkdir -p "$SUM_DIR"
+          cp "$GITHUB_WORKSPACE/$ZIP_NAME" "$REL_APK" "$SUM_DIR/"
+          (cd "$SUM_DIR" && sha256sum "$ZIP_NAME" "$(basename "$REL_APK")" > "$GITHUB_WORKSPACE/SHA256SUMS.txt")
           cat "$GITHUB_WORKSPACE/SHA256SUMS.txt"
           unzip -l "$GITHUB_WORKSPACE/$ZIP_NAME"
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
@@ -142,14 +178,17 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VoiceForge-X-APK
+          if-no-files-found: error
           path: |
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
+            app/build/outputs/mapping/release/mapping.txt
 
       - name: Upload Zygisk Magisk/KernelSU Module
         uses: actions/upload-artifact@v4
         with:
           name: VoiceForge-Zygisk-Module
+          if-no-files-found: error
           path: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt

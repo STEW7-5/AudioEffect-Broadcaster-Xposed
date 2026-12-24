@@ -40,8 +40,8 @@ android {
         applicationId = "me.express016.audioeffectbroadcasterxposed"
         minSdk = 24
         targetSdk = 36
-        versionCode = 35
-        versionName = "3.3.0"
+        versionCode = 36
+        versionName = "3.3.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

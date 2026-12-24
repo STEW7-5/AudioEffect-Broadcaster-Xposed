@@ -131,20 +131,24 @@ inline bool shouldSkipLibrary(const dl_phdr_info* info, const char* skipLibName,
     if (!name || name[0] == '\0') return true;
     if (appLibsOnly && !isAllowedAppLibraryPath(name)) return true;
 
-    // Defense-in-depth case-insensitive exclusion of system, runtime, GPU, audio & hooker libs
+    // Match denylist strictly against the library basename (never full package path!)
+    // so app libs like libmediaengine.so / libmediasoup.so are NOT falsely skipped!
+    const char* slash = std::strrchr(name, '/');
+    const char* base = slash ? (slash + 1) : name;
     static constexpr const char* kDeniedSubstrings[] = {
         "libvoiceforge_zygisk", "libzygisk", "liblsposed", "libdobby", "libbytehook",
         "libshadowhook", "libc.so", "libm.so", "libdl.so", "libdl_android",
-        "linker", "libart", "libnativeloader", "libandroid_runtime", "libopenjdk",
-        "libhwui", "libbinder", "libhwbinder", "libgles", "libegl", "libvulkan",
-        "vulkan.", "libvk_layer", "libllvm", "libmali", "libadreno", "libgralloc",
-        "libdrm", "libcuda", "libopencl", "libneuralnetworks", "libnativebridge",
-        "libhoudini", "libndk_translation", "libaaudio.so", "libopensles.so",
-        "libwilhelm.so", "libaudioclient", "libaudiotrack", "libaaudio_internal",
-        "libmedia", "libstagefright", "libhidl", "libvndksupport", "[vdso]"
+        "linker", "libart.so", "libartd.so", "libartbase", "libnativeloader",
+        "libandroid_runtime", "libopenjdk", "libhwui", "libbinder", "libhwbinder",
+        "libgles", "libegl", "libvulkan", "vulkan.", "libvk_layer", "libllvm",
+        "libmali", "libadreno", "libgralloc", "libdrm.so", "libcuda", "libopencl",
+        "libneuralnetworks", "libnativebridge", "libhoudini", "libndk_translation",
+        "libaaudio.so", "libopensles.so", "libwilhelm.so", "libaudioclient",
+        "libaudiotrack", "libaaudio_internal", "libmedia.so", "libmediandk.so",
+        "libstagefright", "libhidl", "libvndksupport", "[vdso]"
     };
     for (const char* sub : kDeniedSubstrings) {
-        if (containsIgnoreCase(name, sub)) return true;
+        if (containsIgnoreCase(base, sub)) return true;
     }
     if (skipLibName && std::strstr(name, skipLibName) != nullptr) return true;
     return false;
@@ -268,20 +272,25 @@ size_t computeSymCount(
         uint32_t bloomSize = gh[2];
         if (nbuckets > 0 && nbuckets <= (1u << 20) && bloomSize <= (1u << 20)) {
             size_t bloomBytes = static_cast<size_t>(bloomSize) * sizeof(ElfW(Addr));
-            uintptr_t bucketsAddr = dtGnuHash + 4u * sizeof(uint32_t) + bloomBytes;
+            uintptr_t bucketsAddr = 0;
             size_t bucketsBytes = static_cast<size_t>(nbuckets) * sizeof(uint32_t);
-            if (isRangeInReadableLoad(info, bucketsAddr, bucketsBytes)) {
+            if (!__builtin_add_overflow(dtGnuHash + 4u * sizeof(uint32_t), bloomBytes, &bucketsAddr) &&
+                isRangeInReadableLoad(info, bucketsAddr, bucketsBytes)) {
                 const auto* buckets = reinterpret_cast<const uint32_t*>(bucketsAddr);
-                uint32_t maxSym = symoffset;
+                uint32_t maxSym = 0;
                 for (uint32_t i = 0; i < nbuckets; ++i) {
                     if (buckets[i] > maxSym) maxSym = buckets[i];
                 }
-                if (maxSym >= symoffset) {
-                    uintptr_t chainsAddr = bucketsAddr + bucketsBytes;
+                if (maxSym < symoffset) {
+                    return static_cast<size_t>(symoffset);
+                }
+                uintptr_t chainsAddr = 0;
+                if (!__builtin_add_overflow(bucketsAddr, bucketsBytes, &chainsAddr)) {
                     uint32_t idx = maxSym;
                     uint32_t limit = 0;
                     while (limit++ < (1u << 18)) {
-                        uintptr_t entryAddr = chainsAddr + static_cast<size_t>(idx - symoffset) * sizeof(uint32_t);
+                        uintptr_t entryAddr = 0;
+                        if (__builtin_add_overflow(chainsAddr, static_cast<size_t>(idx - symoffset) * sizeof(uint32_t), &entryAddr)) break;
                         if (!isRangeInReadableLoad(info, entryAddr, sizeof(uint32_t))) break;
                         uint32_t val = *reinterpret_cast<const uint32_t*>(entryAddr);
                         ++idx;

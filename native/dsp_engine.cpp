@@ -359,6 +359,11 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
     // 1. Rumble High-Pass
     float x = polish ? s.rumbleHp.process(in) : in;
 
+    // 1b. Pre-pitch 9.4kHz hiss notch (>=24kHz) so mic self-noise peak is cut BEFORE pitch-shifting
+    if (config_.hissCutAmount > 0.03f && sampleRate_ >= 24000 && (config_.flags & kFlagWhisper) == 0) {
+        x = s.hissNotch9k.process(x);
+    }
+
     // 2. Pre-FX envelope (for noise gate)
     float absIn = std::fabs(x);
     s.env += ((absIn > s.env) ? envAtk_ : envRel_) * (absIn - s.env);
@@ -369,6 +374,7 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         float thresh = dbToLinear(clampf(config_.noiseGateDb, -80.0f, 0.0f));
         float target = (s.env >= thresh) ? 1.0f : 0.0f;
         s.gateGain += ((target > s.gateGain) ? gateAtk_ : gateRel_) * (target - s.gateGain);
+        if (s.gateGain < 1e-18f) s.gateGain = 0.0f;
         x *= s.gateGain;
     }
 
@@ -462,18 +468,20 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
 
     // 9. Ring modulator (Robot / Alien)
     if (config_.robotFreqHz > 5.0f && config_.robotMix > 0.01f) {
+        float modFreq = clampf(config_.robotFreqHz, 20.0f, std::min(400.0f, sr * 0.45f));
         float mod = std::sin(kTwoPi * s.robotPhase);
-        s.robotPhase += config_.robotFreqHz / sr;
-        if (s.robotPhase >= 1.0f) s.robotPhase -= 1.0f;
+        s.robotPhase += modFreq / sr;
+        s.robotPhase -= std::floor(s.robotPhase);
         float mix = clampf(config_.robotMix, 0.0f, 1.0f);
         x = x * (1.0f - mix) + (x * mod * 1.25f) * mix;
     }
 
     // 10. Tremolo LFO
     if (config_.tremoloRateHz > 0.2f && config_.tremoloDepth > 0.01f) {
+        float tremFreq = clampf(config_.tremoloRateHz, 0.2f, 30.0f);
         float lfo = 0.5f * (1.0f + std::sin(kTwoPi * s.tremoloPhase));
-        s.tremoloPhase += config_.tremoloRateHz / sr;
-        if (s.tremoloPhase >= 1.0f) s.tremoloPhase -= 1.0f;
+        s.tremoloPhase += tremFreq / sr;
+        s.tremoloPhase -= std::floor(s.tremoloPhase);
         float depth = clampf(config_.tremoloDepth, 0.0f, 1.0f);
         x *= (1.0f - depth * (1.0f - lfo));
     }
@@ -486,12 +494,16 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
 
     // 12. Bitcrusher / Lo-Fi
     if (config_.bitcrushBits < 15.5f || config_.bitcrushDownsample > 1.5f) {
-        int ds = std::max(1, static_cast<int>(config_.bitcrushDownsample));
+        int ds = static_cast<int>(clampf(config_.bitcrushDownsample, 1.0f, 16.0f));
         if (++s.holdCounter >= ds) {
             s.holdCounter = 0;
             float bits = clampf(config_.bitcrushBits, 3.0f, 16.0f);
             float steps = std::pow(2.0f, bits - 1.0f);
-            s.holdSample = std::round(x * steps) / steps;
+            if (std::isfinite(x) && std::isfinite(steps) && steps > 0.0f) {
+                s.holdSample = std::round(x * steps) / steps;
+            } else {
+                s.holdSample = 0.0f;
+            }
         }
         x = s.holdSample;
     }
@@ -541,11 +553,8 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         x -= sibBand * (1.0f - s.deEssGain);
     }
 
-    // 16. Anti-fizz / hiss notch (9.4kHz calibrated peak) + low-pass ceiling (Nyquist-scaled!)
+    // 16. Anti-fizz / hiss low-pass ceiling (Nyquist-scaled; 9.4kHz notch runs pre-pitch!)
     if (config_.hissCutAmount > 0.03f && (config_.flags & kFlagWhisper) == 0) {
-        if (sampleRate_ >= 24000) {
-            x = s.hissNotch9k.process(x);
-        }
         x = s.hissLowPass.process(x);
     }
 
@@ -573,7 +582,8 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
         float delaySamples = clampf(config_.echoDelayMs * sr * 0.001f, 16.0f, static_cast<float>(eSize - 2));
         float delayed = readLinear(s.echoBuf, static_cast<float>(s.echoWriteIdx) - delaySamples);
         float fb = clampf(config_.echoFeedback, 0.0f, 0.78f);
-        s.echoBuf[s.echoWriteIdx] = softLimit(x + delayed * fb);
+        float fbVal = softLimit(x + delayed * fb);
+        s.echoBuf[s.echoWriteIdx] = (std::fabs(fbVal) < 1e-18f) ? 0.0f : fbVal;
         float mix = clampf(config_.echoMix, 0.0f, 1.0f);
         x = x * (1.0f - mix * 0.25f) + delayed * mix;
         if (++s.echoWriteIdx >= eSize) s.echoWriteIdx = 0;
@@ -592,6 +602,7 @@ float VoiceDspEngine::processSample(int ch, float in, float& alignedDryOut) {
     float out = softLimit(x);
     if (!std::isfinite(out)) {
         s.resetStates();
+        alignedDryOut = 0.0f;
         return 0.0f;
     }
     return clampf(out, -1.0f, 1.0f);
@@ -661,7 +672,8 @@ void VoiceDspEngine::processPcm16(int16_t* buffer, int frameCount, int channels)
             float in = static_cast<float>(buffer[idx]) * kInv32768;
             float alignedDry = in;
             float out = processSample(c, in, alignedDry);
-            float mixed = clampf(out * wet + alignedDry * dry, -1.0f, 1.0f);
+            float rawMixed = out * wet + alignedDry * dry;
+            float mixed = std::isfinite(rawMixed) ? clampf(rawMixed, -1.0f, 1.0f) : 0.0f;
             buffer[idx] = static_cast<int16_t>(std::lrintf(mixed * 32767.0f));
         }
     }
@@ -695,7 +707,8 @@ void VoiceDspEngine::processPcm8(uint8_t* buffer, int frameCount, int channels) 
             float in = (static_cast<float>(buffer[idx]) - 128.0f) / 128.0f;
             float alignedDry = in;
             float out = processSample(c, in, alignedDry);
-            float mixed = clampf(out * wet + alignedDry * dry, -1.0f, 1.0f);
+            float rawMixed = out * wet + alignedDry * dry;
+            float mixed = std::isfinite(rawMixed) ? clampf(rawMixed, -1.0f, 1.0f) : 0.0f;
             buffer[idx] = static_cast<uint8_t>(clampf(std::lrintf(mixed * 127.0f + 128.0f), 0.0f, 255.0f));
         }
     }

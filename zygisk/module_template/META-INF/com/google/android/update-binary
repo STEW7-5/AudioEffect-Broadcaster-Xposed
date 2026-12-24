@@ -8,10 +8,10 @@ umask 022
 ui_print() { echo "$1"; }
 
 require_new_magisk() {
-  ui_print "*******************************"
-  ui_print " Please install Magisk v24.0+! "
-  ui_print " (Zygisk requires Magisk 24+)  "
-  ui_print "*******************************"
+  ui_print "*********************************"
+  ui_print " Please install Magisk v27.0+!   "
+  ui_print " (Zygisk API v5 requires 27.0+)  "
+  ui_print "*********************************"
   exit 1
 }
 
@@ -21,7 +21,7 @@ ZIPFILE=$3
 mount /data 2>/dev/null
 [ -f /data/adb/magisk/util_functions.sh ] || require_new_magisk
 . /data/adb/magisk/util_functions.sh
-[ "${MAGISK_VER_CODE:-0}" -lt 24000 ] && require_new_magisk
+[ "${MAGISK_VER_CODE:-0}" -lt 27000 ] && require_new_magisk
 
 install_module
 exit 0

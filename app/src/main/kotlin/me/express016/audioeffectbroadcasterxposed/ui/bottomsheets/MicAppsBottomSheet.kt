@@ -2,12 +2,6 @@ package me.express016.audioeffectbroadcasterxposed.ui.bottomsheets
 
 import android.content.pm.ApplicationInfo
 import android.graphics.drawable.Drawable
-
-data class AppUiModel(
-    val packageName: String,
-    val label: String,
-    val icon: Drawable
-)
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -67,6 +60,12 @@ import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextMuted
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextPrimary
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextSecondary
 import me.express016.audioeffectbroadcasterxposed.ui.theme.VfVoid
+
+data class AppUiModel(
+    val packageName: String,
+    val label: String,
+    val icon: Drawable
+)
 
 @Composable
 fun MicAppsSheetContent(viewModel: HomeViewModel) {

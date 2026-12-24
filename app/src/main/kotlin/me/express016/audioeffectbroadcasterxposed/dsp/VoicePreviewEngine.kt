@@ -22,12 +22,7 @@ import kotlin.math.sqrt
 
 /**
  * Live local Mic -> VoiceForge DSP -> Speaker/Headset monitor.
- * Hardened with:
- *  - Atomic lifecycle generation guard + clean join/stop on restart
- *  - Sample rate fallback (48k -> 44.1k -> 16k) with actual STATE_INITIALIZED probe
- *  - AtomicBoolean configDirty (zero dropped updates)
- *  - Low-latency AudioTrack mode (API 26+ PERFORMANCE_MODE_LOW_LATENCY)
- *  - Headset detection helper & suppressed spurious errors on intentional stop()
+ * Hardened against rapid start/stop races, stale threads, and blocking UI-thread stop().
  */
 class VoicePreviewEngine {
     private val _isRunning = MutableStateFlow(false)
@@ -45,10 +40,8 @@ class VoicePreviewEngine {
     private val configDirty = AtomicBoolean(true)
     @Volatile
     private var running = false
-    @Volatile
-    private var workerThread: Thread? = null
-    @Volatile
-    private var activeRecorder: AudioRecord? = null
+    private val workerThread = AtomicReference<Thread?>(null)
+    private val activeRecorder = AtomicReference<AudioRecord?>(null)
 
     fun updateConfig(config: VoiceConfig) {
         latestConfig.set(config.copy(enabled = true))
@@ -63,14 +56,18 @@ class VoicePreviewEngine {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
         val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         return outputs.any { d ->
-            d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                d.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                d.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            val type = d.type
+            type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    type == AudioDeviceInfo.TYPE_BLE_HEADSET)
         }
     }
+
+    private fun isActive(myGen: Int): Boolean = running && generation.get() == myGen
 
     @SuppressLint("MissingPermission")
     fun start(config: VoiceConfig) {
@@ -78,7 +75,7 @@ class VoicePreviewEngine {
         val prevThread: Thread?
         synchronized(lifecycleLock) {
             if (running) return
-            prevThread = workerThread
+            prevThread = workerThread.get()
             myGen = generation.incrementAndGet()
             latestConfig.set(config.copy(enabled = true))
             configDirty.set(true)
@@ -87,20 +84,19 @@ class VoicePreviewEngine {
             _isRunning.value = true
         }
 
-        val t = thread(name = "VoiceForgePreview-$myGen", priority = Thread.MAX_PRIORITY) {
-            // Wait briefly for any previous session to finish releasing AudioRecord hardware
-            try { prevThread?.join(400) } catch (_: Throwable) {}
-            if (!running || generation.get() != myGen) return@thread
+        val t = thread(start = false, name = "VoiceForgePreview-$myGen", priority = Thread.MAX_PRIORITY) {
+            try { prevThread?.join(800) } catch (_: Throwable) {}
+            if (!isActive(myGen)) return@thread
 
             var recorder: AudioRecord? = null
             var player: AudioTrack? = null
             var nativeHandle = 0L
 
             try {
-                // Probe supported capture sample rate AND verify actual STATE_INITIALIZED
                 var chosenRate = 0
                 var minRec = -1
                 for (sr in intArrayOf(48000, 44100, 16000)) {
+                    if (!isActive(myGen)) return@thread
                     val m = AudioRecord.getMinBufferSize(
                         sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                     )
@@ -116,6 +112,10 @@ class VoicePreviewEngine {
                     } catch (_: Throwable) {
                         null
                     }
+                    if (!isActive(myGen)) {
+                        try { candidate?.release() } catch (_: Throwable) {}
+                        return@thread
+                    }
                     if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
                         recorder = candidate
                         chosenRate = sr
@@ -125,19 +125,16 @@ class VoicePreviewEngine {
                         try { candidate?.release() } catch (_: Throwable) {}
                     }
                 }
+                if (!isActive(myGen)) return@thread
                 if (recorder == null || chosenRate <= 0 || minRec <= 0) {
-                    if (running && generation.get() == myGen) {
-                        _error.value = "الميكروفون مشغول بتطبيق آخر أو تعذر تهيئته"
-                    }
+                    _error.value = "الميكروفون مشغول بتطبيق آخر أو تعذر تهيئته"
                     return@thread
                 }
-                activeRecorder = recorder
+                activeRecorder.set(recorder)
 
                 val minPlay = AudioTrack.getMinBufferSize(
                     chosenRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(1024)
-
-                // ~10ms buffer balances low latency against underruns on busy devices
                 val frameBuf = ShortArray((chosenRate / 100).coerceIn(256, 512))
 
                 val attrsBuilder = AudioAttributes.Builder()
@@ -147,7 +144,6 @@ class VoicePreviewEngine {
                     @Suppress("DEPRECATION")
                     attrsBuilder.setFlags(AudioAttributes.FLAG_LOW_LATENCY)
                 }
-
                 val trackBuilder = AudioTrack.Builder()
                     .setAudioAttributes(attrsBuilder.build())
                     .setAudioFormat(
@@ -159,18 +155,17 @@ class VoicePreviewEngine {
                     )
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setBufferSizeInBytes(minPlay.coerceAtLeast(frameBuf.size * 4))
-
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 }
+                if (!isActive(myGen)) return@thread
                 player = trackBuilder.build()
                 if (player.state != AudioTrack.STATE_INITIALIZED) {
-                    if (running && generation.get() == myGen) {
-                        _error.value = "تعذر تشغيل مخرج الصوت للمعاينة"
-                    }
+                    if (isActive(myGen)) _error.value = "تعذر تشغيل مخرج الصوت للمعاينة"
                     return@thread
                 }
 
+                if (!isActive(myGen)) return@thread
                 nativeHandle = if (NativeDsp.isAvailable) NativeDsp.nativeCreate() else 0L
                 val kotlinDsp = KotlinDspEngine()
                 val initCfg = latestConfig.get()
@@ -183,10 +178,11 @@ class VoicePreviewEngine {
                 kotlinDsp.setConfig(initCfg)
                 configDirty.set(false)
 
+                if (!isActive(myGen)) return@thread
                 recorder.startRecording()
                 player.play()
 
-                while (running && generation.get() == myGen) {
+                while (isActive(myGen)) {
                     if (configDirty.getAndSet(false)) {
                         val cfg = latestConfig.get()
                         if (useNative && nativeHandle != 0L) {
@@ -197,9 +193,7 @@ class VoicePreviewEngine {
 
                     val read = recorder.read(frameBuf, 0, frameBuf.size)
                     if (read < 0) {
-                        if (running && generation.get() == myGen) {
-                            _error.value = "انقطعت قراءة الميكروفون (رمز $read)"
-                        }
+                        if (isActive(myGen)) _error.value = "انقطعت قراءة الميكروفون (رمز $read)"
                         break
                     }
                     if (read > 0) {
@@ -219,11 +213,11 @@ class VoicePreviewEngine {
                     }
                 }
             } catch (t: Throwable) {
-                if (running && generation.get() == myGen) {
+                if (isActive(myGen)) {
                     _error.value = "خطأ في المعاينة: ${t.message ?: "غير معروف"}"
                 }
             } finally {
-                if (activeRecorder === recorder) activeRecorder = null
+                activeRecorder.compareAndSet(recorder, null)
                 try { recorder?.stop() } catch (_: Throwable) {}
                 try { recorder?.release() } catch (_: Throwable) {}
                 try { player?.stop() } catch (_: Throwable) {}
@@ -236,13 +230,16 @@ class VoicePreviewEngine {
                         _level.value = 0f
                         _isRunning.value = false
                         running = false
-                        workerThread = null
+                        workerThread.set(null)
                     }
                 }
             }
         }
         synchronized(lifecycleLock) {
-            if (generation.get() == myGen) workerThread = t
+            if (generation.get() == myGen) {
+                workerThread.set(t)
+                t.start()
+            }
         }
     }
 
@@ -251,10 +248,14 @@ class VoicePreviewEngine {
         synchronized(lifecycleLock) {
             generation.incrementAndGet()
             running = false
-            rec = activeRecorder
+            rec = activeRecorder.getAndSet(null)
             _level.value = 0f
             _isRunning.value = false
         }
-        try { rec?.stop() } catch (_: Throwable) {}
+        if (rec != null) {
+            thread(isDaemon = true, name = "VoiceForgePreviewStop") {
+                try { rec.stop() } catch (_: Throwable) {}
+            }
+        }
     }
 }
