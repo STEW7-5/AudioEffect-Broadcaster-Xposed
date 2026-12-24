@@ -1,29 +1,27 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Keep Xposed entry point
+-keep class me.express016.audioeffectbroadcasterxposed.Hook {
+    public <init>();
+    public *;
+}
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep MainActivity.isModuleActive hook target
+-keepclassmembers class me.express016.audioeffectbroadcasterxposed.MainActivity {
+    public boolean isModuleActive();
+}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep JNI bridge methods
+-keep class me.express016.audioeffectbroadcasterxposed.dsp.NativeDsp {
+    native <methods>;
+    public *;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep exported ContentProvider
+-keep class me.express016.audioeffectbroadcasterxposed.data.ipc.ConfigProvider {
+    public *;
+}
 
+# Strip verbose/debug logs in release but retain warnings/errors for diagnostics
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
-    public static int i(...);
-    public static int w(...);
-    public static int e(...);
 }

@@ -1,23 +1,26 @@
-# AudioEffect-Broadcaster-Xposed
-An Xposed module designed to broadcast audio session creation and destruction events system-wide. This allows applications like Wavelet and Viper4Android to detect audio streams from any app and apply their audio effects, even from apps that don't normally support it.
+# VoiceForge X (AudioEffect-Broadcaster-Xposed v3.0.0)
 
-## Requirements
-*   A compatible Xposed Framework installed (e.g. LSPosed).
+تطوير شامل لمشروع **AudioEffect-Broadcaster-Xposed** ليصبح محرك تعديل صوت وترددات مزدوج الطبقة (**LSPosed Java + Zygisk Native**) يعمل على **الميكروفون نفسه** (مثل Google Meet وWhatsApp وDiscord وZoom) مع حماية **Zero-Leak** لمنع تسريب الصوت الخام، مع الحفاظ الكامل على ميزة بث جلسات `ExoPlayer` و`AudioTrack` الأصلية.
 
-## Installation
-1.  Download the latest release of the AudioEffect-Broadcaster-Xposed module from the [releases](../../releases) page.
-2.  Install the APK on your device.
-3.  Open your Xposed manager app (e.g. LSPosed).
-4.  Enable the **AudioEffect-Broadcaster-Xposed** module and ensure it is scoped to the apps you want to affect.
+## المزايا الرئيسية
+- **هيكلة مزدوجة الطبقات (Dual-Layer):**
+  - **LSPosed (Java/Kotlin):** اعتراض جميع نسخ `AudioRecord.read(...)` (`short[]`, `byte[]`, `float[]`, `ByteBuffer`) وحماية `MediaRecorder.start()` + الحفاظ على `ExoPlayer`/`AudioTrack` broadcaster.
+  - **Zygisk Native (C++17 / NDK):** اعتراض `libaaudio.so` (`AAudioStream_read` و`AAudioStreamBuilder_setDataCallback`) و`libOpenSLES.so` (مسار تسجيل `AndroidSimpleBufferQueue`) ومكتبات `dlopen` الديناميكية مثل WebRTC داخل **Google Meet**.
+- **حماية منع التسريب (Zero-Leak / Fail-Closed):**
+  - عند تفعيل وضع الإغلاق الآمن، يتم كتم البافر بالكامل بدلاً من تمرير الصوت الخام في حالة أي خطأ أو صيغة غير مدعومة.
+  - زر **كتم طارئ (Hard Mute)** فوري في الواجهة.
+- **15 نمط صوت جاهز + معالجة DSP فورية:**
+  - طبيعي، عميق، ناعم/أنثوي، سنجاب، روبوت، وحش/ظلام، راديو، هاتف قديم، مكبر صوت، كهف/صدى، فضائي، همس، 8-بت، هيليوم، ومخصص.
+  - معادل **5-Band Parametric EQ** (`60Hz`, `250Hz`, `1kHz`, `3.5kHz`, `8kHz`)، **Pitch**، **Formant**، **Ring Mod**، **Echo**، **Chorus**، **Tremolo**، **Drive**، **Bitcrusher**، **Bandpass**، **Whisper**، **Sub-Octave**، و**Noise Gate**.
+- **واجهة Obsidian Studio (Jetpack Compose):**
+  - مؤشرات حالة حية لطبقات **LSPosed** و**Zygisk** و**Zero-Leak**.
+  - **تجربة الصوت مباشرة (Live Mic Preview)** مع موجة صوتية متحركة قبل الدخول للمكالمة.
+  - دعم أندرويد **8.0 إلى 16 (API 26–36)**.
 
-## Problem
-Many popular audio effect applications, such as Wavelet and Viper4Android, rely on Android's standard AudioEffect broadcasts (`ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION` and `ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION`) to detect when an audio session starts or ends. However, not all applications send these broadcasts, which means that these audio effect apps won't detect the audio and therefore won't apply any effects.
-
-## Solution
-**AudioEffect-Broadcaster-Xposed** forces applications to announce their audio sessions. It does this by hooking into the Android media framework with two-layer approach:
-
-First, it targets `ExoPlayer` (`androidx.media3` and `com.google.android.exoplayer2`), the most common media player library. By monitoring the `setPlayWhenReady` method, it can tell when audio starts and stops, and broadcasts the standard `ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION` and `ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION` intents accordingly.
-
-As a fallback for apps that don't use ExoPlayer, the module hooks the fundamental `android.media.AudioTrack` class. By watching for `play` and `pause`/`stop`/`release`/`flush` events, it ensures nearly all audio playback is detected and broadcasted correctly.
-
-This makes previously unsupported apps visible to audio effect engines like Wavelet and Viper4Android.
+## البناء والتثبيت
+1. يقوم **GitHub Actions** (`.github/workflows/build.yml`) ببناء:
+   - ملف **APK** لموديول LSPosed (`VoiceForge-X-APK`).
+   - وحدة **Zygisk** القابلة للتفليش عبر Magisk / KernelSU / APatch (`VoiceForge-Zygisk-v3.0.0.zip`).
+2. ثبّت الـ APK وفعّله في **LSPosed** مع تحديد التطبيقات المستهدفة (مثل Google Meet: `com.google.android.apps.tachyon`).
+3. فلّش وحدة `VoiceForge-Zygisk-v3.0.0.zip` في **Magisk / KernelSU / APatch** وأعد تشغيل الجهاز لتفعيل هوك AAudio/OpenSL Native.
+4. افتح **VoiceForge Studio**، اضغط زر المزامنة واختر صوتك!

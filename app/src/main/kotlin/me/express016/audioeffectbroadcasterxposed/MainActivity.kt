@@ -1,14 +1,11 @@
 package me.express016.audioeffectbroadcasterxposed
 
-import android.annotation.SuppressLint
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.annotation.Keep
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Scaffold
 import me.express016.audioeffectbroadcasterxposed.data.local.AppSettingsManagerImpl
 import me.express016.audioeffectbroadcasterxposed.di.HomeVMFactory
 import me.express016.audioeffectbroadcasterxposed.ui.screens.home.HomeScreen
@@ -21,25 +18,21 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences(PREFS, MODE_PRIVATE)
     }
 
-    @SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
-    @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        val viewModel by viewModels<HomeViewModel> {
+            HomeVMFactory(AppSettingsManagerImpl(prefs), applicationContext)
+        }
+
         setContent {
             AudioEffectBroadcasterTheme {
-                Scaffold {
-                    val viewModel by viewModels<HomeViewModel> {
-                        HomeVMFactory(AppSettingsManagerImpl(prefs))
-                    }
-                    HomeScreen(viewModel, ::isModuleActive)
-                }
+                HomeScreen(viewModel = viewModel, isModuleActive = ::isModuleActive)
             }
         }
     }
 
     @Keep
     fun isModuleActive() = false
-
 }

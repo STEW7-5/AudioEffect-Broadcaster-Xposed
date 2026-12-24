@@ -1,46 +1,41 @@
 package me.express016.audioeffectbroadcasterxposed.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
-)
-
-private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40
+private val VoiceForgeDarkScheme = darkColorScheme(
+    primary = VfCyan,
+    onPrimary = Color(0xFF002026),
+    primaryContainer = VfCyanDim,
+    onPrimaryContainer = VfTextPrimary,
+    secondary = VfViolet,
+    onSecondary = Color.White,
+    secondaryContainer = VfSurfaceHigh,
+    onSecondaryContainer = VfTextPrimary,
+    tertiary = VfEmerald,
+    onTertiary = Color(0xFF002112),
+    background = VfVoid,
+    onBackground = VfTextPrimary,
+    surface = VfSurface,
+    onSurface = VfTextPrimary,
+    surfaceVariant = VfSurfaceHigh,
+    onSurfaceVariant = VfTextSecondary,
+    outline = VfBorder,
+    error = VfCrimson,
+    onError = Color.White,
+    errorContainer = Color(0xFF3E1418),
+    onErrorContainer = Color(0xFFFFB4AB)
 )
 
 @Composable
 fun AudioEffectBroadcasterTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = when {
-        dynamicColor -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
-
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = VoiceForgeDarkScheme,
         typography = Typography,
         content = content
     )
 }
-

@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">AudioEffect Broadcaster Xposed</string>
-    <string name="xposed_description">Broadcasts AudioEffect to let equalizers apply effects.</string>
+    <string name="app_name">VoiceForge X</string>
+    <string name="xposed_description">Dual-layer LSPosed + Zygisk zero-leak microphone voice changer, EQ &amp; AudioEffect broadcaster.</string>
 </resources>

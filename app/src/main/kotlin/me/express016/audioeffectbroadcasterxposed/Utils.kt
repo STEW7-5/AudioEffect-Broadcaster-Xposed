@@ -9,7 +9,7 @@ object Utils {
     fun broadcastAudioEffectAction(
         audioSessionId: Int, event: String
     ) {
-        val targetContext = AndroidAppHelper.currentApplication()
+        val targetContext = AndroidAppHelper.currentApplication() ?: return
 
         Log.d(
             TAG,
@@ -22,8 +22,10 @@ object Utils {
             putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
         }
 
-        targetContext.sendBroadcast(
-            intent
-        )
+        try {
+            targetContext.sendBroadcast(intent)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed broadcasting AudioEffect event: ${t.message}")
+        }
     }
 }

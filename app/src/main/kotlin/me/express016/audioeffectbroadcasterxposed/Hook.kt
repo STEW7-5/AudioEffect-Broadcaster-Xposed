@@ -8,6 +8,8 @@ import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.XSharedPreferences
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import me.express016.audioeffectbroadcasterxposed.hooks.HookConfigClient
+import me.express016.audioeffectbroadcasterxposed.hooks.hookAudioRecord
 import me.express016.audioeffectbroadcasterxposed.hooks.hookAudioTrack
 import me.express016.audioeffectbroadcasterxposed.hooks.hookExoPlayerImpl
 import me.express016.audioeffectbroadcasterxposed.model.ExecutionMode
@@ -20,16 +22,7 @@ class Hook @Keep constructor() : IXposedHookLoadPackage {
         }
     }
 
-    val forceAudioTrackPackages =
-        prefs.getStringSet(PREFS_FORCED_AUDIOTRACK_PACKAGES, DEFAULT_FORCE_AUDIOTRACK_PACKAGES)
-            ?: DEFAULT_FORCE_AUDIOTRACK_PACKAGES
-    val delay = prefs.getLong(PREFS_DELAYS, 0)
-    val executionMode = ExecutionMode.entries.getOrElse(
-        prefs.getInt(PREFS_EXECUTION_MODE, ExecutionMode.POST_HOOK.ordinal)
-    ) { ExecutionMode.POST_HOOK }
-
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-
         when (lpparam.packageName) {
             BuildConfig.APPLICATION_ID -> {
                 val appClazz =
@@ -39,32 +32,54 @@ class Hook @Keep constructor() : IXposedHookLoadPackage {
                     appClazz, "isModuleActive", XC_MethodReplacement.returnConstant(true)
                 )
 
-                Log.d(TAG, "Hooked $appClazz")
+                Log.d(TAG, "Hooked self module status check")
             }
 
             else -> {
+                // Skip system_server or android core framework for mic DSP hooking
+                if (lpparam.packageName == "android") return
+
+                val forceAudioTrackPackages = try {
+                    prefs.reload()
+                    prefs.getStringSet(
+                        PREFS_FORCED_AUDIOTRACK_PACKAGES,
+                        DEFAULT_FORCE_AUDIOTRACK_PACKAGES
+                    ) ?: DEFAULT_FORCE_AUDIOTRACK_PACKAGES
+                } catch (_: Throwable) {
+                    DEFAULT_FORCE_AUDIOTRACK_PACKAGES
+                }
+
+                val delay = try {
+                    prefs.getLong(PREFS_DELAYS, 0L)
+                } catch (_: Throwable) {
+                    0L
+                }
+
+                val executionMode = try {
+                    ExecutionMode.entries.getOrElse(
+                        prefs.getInt(PREFS_EXECUTION_MODE, ExecutionMode.POST_HOOK.ordinal)
+                    ) { ExecutionMode.POST_HOOK }
+                } catch (_: Throwable) {
+                    ExecutionMode.POST_HOOK
+                }
+
+                // 1. Original playback broadcaster hooks (ExoPlayer / AudioTrack -> Wavelet / ViPER)
                 if (forceAudioTrackPackages.contains(lpparam.packageName)) {
-                    Log.d(
-                        TAG,
-                        "${lpparam.packageName} is in force AudioTrack list, trying android.media.AudioTrack"
-                    )
                     hookAudioTrack(lpparam, delay, executionMode)
                 } else {
                     val hookedExoPlayerImpl = hookExoPlayerImpl(lpparam, delay, executionMode)
-
                     if (!hookedExoPlayerImpl) {
-                        Log.d(
-                            TAG,
-                            "No compatible ExoPlayer class found, trying android.media.AudioTrack."
-                        )
                         hookAudioTrack(lpparam, delay, executionMode)
                     }
                 }
 
-                Log.d(TAG, "Hooked ${lpparam.packageName}")
+                // 2. VoiceForge Java microphone DSP & zero-leak hooks (AudioRecord + MediaRecorder)
+                HookConfigClient.currentPackageName = lpparam.packageName
+                hookAudioRecord(lpparam)
+
+                Log.d(TAG, "VoiceForge Java hooks attached to ${lpparam.packageName}")
             }
         }
-
     }
 }
 
@@ -86,5 +101,4 @@ fun ExecutionMode.toHook(block: (XC_MethodHook.MethodHookParam?) -> Any?): XC_Me
             }
         }
     }
-
 }

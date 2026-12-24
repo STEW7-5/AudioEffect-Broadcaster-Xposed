@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(voiceforge_zygisk LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(NATIVE_SHARED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../native)
+
+add_library(voiceforge_zygisk SHARED
+    ${NATIVE_SHARED_DIR}/dsp_engine.cpp
+    src/plt_hook.cpp
+    src/main.cpp
+)
+
+target_include_directories(voiceforge_zygisk PRIVATE
+    ${NATIVE_SHARED_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_options(voiceforge_zygisk PRIVATE
+    -O3
+    -ffast-math
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
+    -Wall
+)
+
+target_link_options(voiceforge_zygisk PRIVATE
+    -Wl,--exclude-libs,ALL
+)
+
+target_link_libraries(voiceforge_zygisk
+    log
+    dl
+    OpenSLES
+)

@@ -1,0 +1,81 @@
+name: Build VoiceForge X (APK + Zygisk)
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    name: Build LSPosed APK & Zygisk Module
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android App APK (Debug & Release)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug assembleRelease --stacktrace
+
+      - name: Build Zygisk Native Module (arm64-v8a, armeabi-v7a, x86_64)
+        env:
+          NDK_DIR: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+          CMAKE_BIN: ${{ env.ANDROID_SDK_ROOT }}/cmake/3.22.1/bin/cmake
+        run: |
+          set -euo pipefail
+          STAGE="$GITHUB_WORKSPACE/build_zygisk_stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/zygisk"
+          cp -r zygisk/module_template/* "$STAGE/"
+
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            OUT="$GITHUB_WORKSPACE/build_zygisk_$ABI"
+            rm -rf "$OUT"
+            "$CMAKE_BIN" -S zygisk -B "$OUT" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-26 \
+              -DCMAKE_BUILD_TYPE=Release
+            "$CMAKE_BIN" --build "$OUT" -j"$(nproc)"
+            cp "$OUT/libvoiceforge_zygisk.so" "$STAGE/zygisk/${ABI}.so"
+          done
+
+          (cd "$STAGE" && zip -r9 "$GITHUB_WORKSPACE/VoiceForge-Zygisk-v3.0.0.zip" .)
+          ls -lh "$GITHUB_WORKSPACE/VoiceForge-Zygisk-v3.0.0.zip"
+
+      - name: Upload LSPosed APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceForge-X-APK
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+
+      - name: Upload Zygisk Magisk/KernelSU Module
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceForge-Zygisk-Module
+          path: VoiceForge-Zygisk-v3.0.0.zip

@@ -1,6 +1,23 @@
 package me.express016.audioeffectbroadcasterxposed.ui.screens.home
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -8,234 +25,1124 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.CardColors
-import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.express016.audioeffectbroadcasterxposed.BuildConfig
 import me.express016.audioeffectbroadcasterxposed.R
+import me.express016.audioeffectbroadcasterxposed.data.ipc.ZygiskStatus
 import me.express016.audioeffectbroadcasterxposed.model.SheetType
+import me.express016.audioeffectbroadcasterxposed.model.VoiceConfig
+import me.express016.audioeffectbroadcasterxposed.model.VoicePreset
 import me.express016.audioeffectbroadcasterxposed.ui.bottomsheets.AppsSheetContent
+import me.express016.audioeffectbroadcasterxposed.ui.bottomsheets.MicAppsSheetContent
 import me.express016.audioeffectbroadcasterxposed.ui.bottomsheets.MiscellaneousSheetContent
-
-sealed class IconResource {
-    data class Vector(val imageVector: ImageVector) : IconResource()
-    data class ResID(val resId: Int) : IconResource()
-}
-
-data class MenuItem(
-    val id: String,
-    val label: String,
-    val icon: IconResource,
-)
-
-val menuItems = listOf(
-    MenuItem(
-        "forced_audiotrack_apps",
-        "Manage Forced AudioTrack Apps",
-        IconResource.ResID(R.drawable.outline_android_24)
-    ), MenuItem("misc", "Miscellaneous", IconResource.ResID(R.drawable.outline_settings_24))
-)
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfAmber
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfBorder
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfCrimson
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfCyan
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfEmerald
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfSurface
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfSurfaceHigh
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextMuted
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextPrimary
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfTextSecondary
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfViolet
+import me.express016.audioeffectbroadcasterxposed.ui.theme.VfVoid
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
-    viewModel: HomeViewModel, isModuleActive: () -> Boolean
+    viewModel: HomeViewModel,
+    isModuleActive: () -> Boolean
 ) {
+    val context = LocalContext.current
+    val config by viewModel.voiceConfig.collectAsStateWithLifecycle()
+    val zygiskStatus by viewModel.zygiskStatus.collectAsStateWithLifecycle()
+    val micTargetApps by viewModel.micTargetApps.collectAsStateWithLifecycle()
+    val allAppsMic by viewModel.allAppsMic.collectAsStateWithLifecycle()
+    val syncMessage by viewModel.syncMessage.collectAsStateWithLifecycle()
+    val isPreviewRunning by viewModel.isPreviewRunning.collectAsStateWithLifecycle()
+    val previewLevel by viewModel.previewLevel.collectAsStateWithLifecycle()
 
-    LocalContext.current
-    val scrollBehavior =
-        TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+    var showAdvancedFx by remember { mutableStateOf(false) }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) viewModel.togglePreview()
+    }
 
     val sheetState = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true, confirmValueChange = {
-            if (it == SheetValue.Hidden) {
-                viewModel.dismissSheet()
-            }
+        skipPartiallyExpanded = true,
+        confirmValueChange = {
+            if (it == SheetValue.Hidden) viewModel.dismissSheet()
             true
-        })
+        }
+    )
+
+    val lsposedActive = isModuleActive()
 
     Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        topBar = {
-            LargeTopAppBar(
-                title = {
-                    Text("Audio Effect Broadcaster", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                },
-                scrollBehavior = scrollBehavior,
-            )
-        },
+        containerColor = VfVoid
     ) { innerPadding ->
-
-
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            item {
-                Spacer(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(16.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xFF0B1120),
+                            VfVoid,
+                            Color(0xFF06080D)
+                        )
+                    )
                 )
-                StatusCard(isModuleActive)
-                Spacer(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(16.dp)
+                .padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 1. Studio Header
+            item {
+                StudioHeader(
+                    version = BuildConfig.VERSION_NAME,
+                    onSyncClick = { viewModel.refreshZygiskStatus() }
                 )
             }
 
-            items(items = menuItems, key = { it.id }) { item ->
-                MenuListItem(
-                    data = item,
-                    enabled = isModuleActive(),
-                    onClick = { viewModel.onMenuItemClicked(item.id) })
+            // Transient sync banner
+            item {
+                AnimatedVisibility(visible = syncMessage != null) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = VfCyan.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, VfCyan.copy(alpha = 0.5f))
+                    ) {
+                        Text(
+                            text = syncMessage.orEmpty(),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            color = VfCyan,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
             }
+
+            // 2. Dual-layer Status Badges (LSPosed + Zygisk Native + Zero-Leak)
+            item {
+                DualLayerStatusBar(
+                    lsposedActive = lsposedActive,
+                    zygiskStatus = zygiskStatus,
+                    zeroLeak = config.zeroLeak
+                )
+            }
+
+            // 3. Master Control Deck + Live Waveform Visualizer + Panic Mute
+            item {
+                MasterControlDeck(
+                    config = config,
+                    isPreviewRunning = isPreviewRunning,
+                    previewLevel = previewLevel,
+                    onToggleMaster = { viewModel.toggleMasterEnabled() },
+                    onToggleMute = { viewModel.toggleMuteMic() },
+                    onTogglePreview = {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted || isPreviewRunning) {
+                            viewModel.togglePreview()
+                        } else {
+                            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                )
+            }
+
+            // 4. Target Apps Quick Card (Google Meet, WhatsApp, Discord, etc.)
+            item {
+                TargetAppsBanner(
+                    count = micTargetApps.size,
+                    allApps = allAppsMic,
+                    onClick = { viewModel.openSheet(SheetType.MIC_TARGET_APPS) }
+                )
+            }
+
+            // 5. Voice Presets Header + 14 Presets Grid
+            item {
+                SectionHeader(
+                    title = "مكتبة الأصوات (15 نمطاً)",
+                    trailing = config.preset.nameAr,
+                    trailingColor = Color(config.preset.accentHex)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                VoicePresetsGrid(
+                    selected = config.preset,
+                    onSelect = { viewModel.selectPreset(it) }
+                )
+            }
+
+            // 6. Pitch & Formant Rack
+            item {
+                PitchFormantCard(
+                    config = config,
+                    onPitchChange = { v -> viewModel.updateVoiceParam { it.copy(pitchSemitones = v) } },
+                    onFormantChange = { v -> viewModel.updateVoiceParam { it.copy(formantShift = v) } },
+                    onGainChange = { v -> viewModel.updateVoiceParam { it.copy(gainDb = v) } },
+                    onReset = { viewModel.resetCustomParameters() }
+                )
+            }
+
+            // 7. 5-Band Parametric EQ
+            item {
+                EqRackCard(
+                    bands = config.eqBandsDb,
+                    onBandChange = { idx, db -> viewModel.updateEqBand(idx, db) }
+                )
+            }
+
+            // 8. Advanced FX & Filters (Robot, Echo, Chorus, Drive, Bitcrush, Bandpass, Whisper, Sub-Octave)
+            item {
+                AdvancedFxCard(
+                    expanded = showAdvancedFx,
+                    config = config,
+                    onToggleExpand = { showAdvancedFx = !showAdvancedFx },
+                    onUpdate = { viewModel.updateVoiceParam(it) }
+                )
+            }
+
+            // 9. Zero-Leak Security Guard Card
+            item {
+                ZeroLeakGuardCard(
+                    config = config,
+                    onToggleZeroLeak = { viewModel.toggleZeroLeak() },
+                    onToggleBlockMr = { viewModel.toggleBlockMediaRecorder() }
+                )
+            }
+
+            // 10. Original Broadcaster Tools (ExoPlayer / AudioTrack -> Wavelet / ViPER)
+            item {
+                SectionHeader(
+                    title = "بث المؤثرات (Playback Broadcaster)",
+                    trailing = "EQ Companion",
+                    trailingColor = VfTextMuted
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CompactActionCard(
+                        modifier = Modifier.weight(1f),
+                        title = "تطبيقات AudioTrack",
+                        subtitle = "إجبار البث",
+                        iconRes = R.drawable.outline_android_24,
+                        accent = VfCyan,
+                        onClick = { viewModel.openSheet(SheetType.FORCED_AUDIOTRACK_APPS) }
+                    )
+                    CompactActionCard(
+                        modifier = Modifier.weight(1f),
+                        title = "إعدادات الهوك",
+                        subtitle = "التأخير والوضع",
+                        iconRes = R.drawable.outline_settings_24,
+                        accent = VfViolet,
+                        onClick = { viewModel.openSheet(SheetType.MISCELLANEOUS) }
+                    )
+                }
+            }
+
+            item { Spacer(modifier = Modifier.height(20.dp)) }
         }
 
         if (viewModel.currentSheet != SheetType.NONE) {
-
             ModalBottomSheet(
                 onDismissRequest = { viewModel.dismissSheet() },
                 sheetState = sheetState,
-                dragHandle = {
-                    BottomSheetDefaults.DragHandle(width = 64.dp)
-                }
+                containerColor = VfSurface,
+                dragHandle = { BottomSheetDefaults.DragHandle(width = 56.dp, color = VfBorder) }
             ) {
-                SheetContent(viewModel.currentSheet, viewModel)
+                when (viewModel.currentSheet) {
+                    SheetType.MIC_TARGET_APPS -> MicAppsSheetContent(viewModel)
+                    SheetType.FORCED_AUDIOTRACK_APPS -> AppsSheetContent(viewModel)
+                    SheetType.MISCELLANEOUS -> MiscellaneousSheetContent(viewModel)
+                    else -> Unit
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SheetContent(type: SheetType, viewModel: HomeViewModel) {
-    when (type) {
-        SheetType.FORCED_AUDIOTRACK_APPS -> AppsSheetContent(
-            viewModel = viewModel
-        )
-
-        SheetType.MISCELLANEOUS -> MiscellaneousSheetContent(viewModel = viewModel)
-        else -> Unit
-    }
-}
-
-
-@Composable
-private fun StatusCard(
-    isModuleActive: () -> Boolean
-) {
-    val enabled = isModuleActive()
-    val statusText = if (enabled) "Module Activated" else "Module Not Activated"
-    val statusIcon =
-        if (enabled) ImageVector.vectorResource(R.drawable.outline_check_24) else ImageVector.vectorResource(
-            R.drawable.outline_close_24
-        )
-
-    ElevatedCard(
+private fun StudioHeader(version: String, onSyncClick: () -> Unit) {
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardColors(
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-            disabledContainerColor = MaterialTheme.colorScheme.errorContainer,
-            disabledContentColor = MaterialTheme.colorScheme.onErrorContainer,
-        ),
-        enabled = enabled, onClick = {},
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(
-            modifier = Modifier.padding(24.dp), verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = statusIcon,
-                contentDescription = null,
-                modifier = Modifier.size(40.dp),
-            )
-
-            Spacer(modifier = Modifier.width(16.dp))
-
-            Column {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(VfCyan)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "$statusText [${BuildConfig.VERSION_CODE}]",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp
+                    text = "VoiceForge Studio",
+                    color = VfTextPrimary,
+                    fontSize = 23.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.5).sp
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = VfViolet.copy(alpha = 0.2f),
+                    border = BorderStroke(1.dp, VfViolet.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = "v$version",
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        color = VfViolet,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Text(
+                text = "LSPosed Java + Zygisk Native • Zero-Leak Mic DSP",
+                color = VfTextSecondary,
+                fontSize = 12.sp
+            )
+        }
+
+        Surface(
+            shape = CircleShape,
+            color = VfSurfaceHigh,
+            border = BorderStroke(1.dp, VfBorder)
+        ) {
+            IconButton(onClick = onSyncClick) {
+                Icon(
+                    imageVector = ImageVector.vectorResource(R.drawable.outline_refresh_24),
+                    contentDescription = "مزامنة",
+                    tint = VfCyan
                 )
             }
         }
     }
 }
 
+@Composable
+private fun DualLayerStatusBar(
+    lsposedActive: Boolean,
+    zygiskStatus: ZygiskStatus,
+    zeroLeak: Boolean
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        StatusPill(
+            modifier = Modifier.weight(1f),
+            label = "LSPosed",
+            value = if (lsposedActive) "نشط" else "غير مفعل",
+            color = if (lsposedActive) VfEmerald else VfAmber
+        )
+        StatusPill(
+            modifier = Modifier.weight(1f),
+            label = "Zygisk",
+            value = when {
+                zygiskStatus.moduleInstalled -> zygiskStatus.moduleVersion
+                zygiskStatus.hasRoot -> "غير مثبت"
+                else -> "بانتظار Root"
+            },
+            color = if (zygiskStatus.moduleInstalled) VfViolet else VfAmber
+        )
+        StatusPill(
+            modifier = Modifier.weight(1f),
+            label = "Zero-Leak",
+            value = if (zeroLeak) "محمي" else "موقوف",
+            color = if (zeroLeak) VfCyan else VfCrimson
+        )
+    }
+}
 
 @Composable
-private fun MenuListItem(
-    modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit, data: MenuItem
+private fun StatusPill(
+    modifier: Modifier,
+    label: String,
+    value: String,
+    color: Color
 ) {
     Surface(
-        enabled = enabled,
-        onClick = onClick,
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = if (enabled) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceDim,
-        tonalElevation = 1.dp,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = VfSurface,
+        border = BorderStroke(1.dp, color.copy(alpha = 0.35f))
     ) {
-        Row(
-            modifier = Modifier
-                .padding(16.dp)
-                .heightIn(min = 48.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-
-            val icon = when (data.icon) {
-                is IconResource.Vector -> data.icon.imageVector
-                is IconResource.ResID -> ImageVector.vectorResource(id = data.icon.resId)
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(color)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = label,
+                    color = VfTextMuted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
             }
-
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(32.dp)
-            )
-            Spacer(modifier = Modifier.width(16.dp))
+            Spacer(modifier = Modifier.height(3.dp))
             Text(
-                text = data.label,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = value,
+                color = color,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
 }
 
+@Composable
+private fun MasterControlDeck(
+    config: VoiceConfig,
+    isPreviewRunning: Boolean,
+    previewLevel: Float,
+    onToggleMaster: () -> Unit,
+    onToggleMute: () -> Unit,
+    onTogglePreview: () -> Unit
+) {
+    val accentColor by animateColorAsState(
+        targetValue = when {
+            config.muteMic -> VfCrimson
+            config.enabled -> Color(config.preset.accentHex)
+            else -> VfBorder
+        },
+        label = "deckAccent"
+    )
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = VfSurface,
+        border = BorderStroke(1.2.dp, accentColor.copy(alpha = if (config.enabled || config.muteMic) 0.7f else 1f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.14f),
+                            Color.Transparent
+                        )
+                    )
+                )
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when {
+                            config.muteMic -> "الميكروفون مكتوم فوراً"
+                            config.enabled -> "مغير الصوت نشط • ${config.preset.nameAr}"
+                            else -> "مغير الصوت متوقف"
+                        },
+                        color = VfTextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                    Text(
+                        text = if (config.enabled)
+                            "التعديل الفوري يعمل على كل الجلسات المستهدفة"
+                        else
+                            "اضغط تشغيل لبدء تغيير الترددات والنبرة",
+                        color = VfTextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Switch(
+                    checked = config.enabled,
+                    onCheckedChange = { onToggleMaster() },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = VfVoid,
+                        checkedTrackColor = VfCyan,
+                        uncheckedTrackColor = VfSurfaceHigh
+                    )
+                )
+            }
+
+            // Real-time Animated Waveform Display
+            LiveWaveformMeter(
+                active = config.enabled || isPreviewRunning,
+                level = if (isPreviewRunning) previewLevel else if (config.enabled) 0.28f else 0.04f,
+                muted = config.muteMic,
+                color = if (config.muteMic) VfCrimson else Color(config.preset.accentHex)
+            )
+
+            // Panic Mute + Live Mic Audition buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onToggleMute,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (config.muteMic) VfCrimson else VfSurfaceHigh,
+                        contentColor = if (config.muteMic) Color.White else VfCrimson
+                    ),
+                    border = BorderStroke(1.dp, VfCrimson.copy(alpha = 0.55f))
+                ) {
+                    Text(
+                        text = if (config.muteMic) "إلغاء الكتم" else "كتم طارئ",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onTogglePreview,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, if (isPreviewRunning) VfEmerald else VfCyan),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (isPreviewRunning) VfEmerald.copy(alpha = 0.16f) else Color.Transparent,
+                        contentColor = if (isPreviewRunning) VfEmerald else VfCyan
+                    )
+                ) {
+                    Text(
+                        text = if (isPreviewRunning) "إيقاف التجربة" else "جرّب صوتك الآن",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveWaveformMeter(
+    active: Boolean,
+    level: Float,
+    muted: Boolean,
+    color: Color
+) {
+    val infinite = rememberInfiniteTransition(label = "wave")
+    val phase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 6.28318f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "phase"
+    )
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF070A12))
+    ) {
+        val barCount = 34
+        val gap = 4.dp.toPx()
+        val barWidth = (size.width - gap * (barCount - 1) - 16.dp.toPx()) / barCount
+        val centerY = size.height / 2f
+
+        for (i in 0 until barCount) {
+            val norm = i.toFloat() / barCount
+            val wave = if (muted || !active) {
+                0.08f
+            } else {
+                val env = sin(norm * Math.PI).toFloat()
+                val ripple = abs(sin(norm * 10f + phase)).coerceIn(0.15f, 1f)
+                (0.12f + ripple * env * (0.45f + level * 1.9f)).coerceIn(0.08f, 0.94f)
+            }
+            val barH = size.height * wave
+            val x = 8.dp.toPx() + i * (barWidth + gap)
+            drawRoundRect(
+                color = if (muted) VfCrimson.copy(alpha = 0.35f) else color.copy(alpha = 0.45f + 0.5f * wave),
+                topLeft = Offset(x, centerY - barH / 2f),
+                size = Size(barWidth, barH),
+                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TargetAppsBanner(
+    count: Int,
+    allApps: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = VfSurface,
+        border = BorderStroke(1.dp, VfBorder),
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(VfViolet.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = ImageVector.vectorResource(R.drawable.outline_android_24),
+                    contentDescription = null,
+                    tint = VfViolet,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "التطبيقات المستهدفة (Meet, WhatsApp...)",
+                    color = VfTextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp
+                )
+                Text(
+                    text = if (allApps) "الوضع العام: كل تطبيقات الميكروفون مفعلة"
+                    else "محدد حالياً: $count تطبيق — اضغط للتعديل",
+                    color = if (allApps) VfEmerald else VfTextSecondary,
+                    fontSize = 12.sp
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = VfSurfaceHigh
+            ) {
+                Text(
+                    text = if (allApps) "الكل" else "$count",
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    color = VfCyan,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String, trailing: String, trailingColor: Color) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            color = VfTextPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 15.sp
+        )
+        Text(
+            text = trailing,
+            color = trailingColor,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp
+        )
+    }
+}
+
+@Composable
+private fun VoicePresetsGrid(
+    selected: VoicePreset,
+    onSelect: (VoicePreset) -> Unit
+) {
+    val rows = remember { VoicePreset.entries.chunked(3) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        rows.forEach { rowPresets ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowPresets.forEach { preset ->
+                    val isSelected = preset == selected
+                    val accent = Color(preset.accentHex)
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onSelect(preset) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSelected) accent.copy(alpha = 0.2f) else VfSurface,
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) accent else VfBorder
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(accent)
+                                )
+                                Text(
+                                    text = preset.tag,
+                                    color = accent.copy(alpha = 0.9f),
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                            Text(
+                                text = preset.nameAr,
+                                color = VfTextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = preset.nameEn,
+                                color = VfTextMuted,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                repeat(3 - rowPresets.size) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PitchFormantCard(
+    config: VoiceConfig,
+    onPitchChange: (Float) -> Unit,
+    onFormantChange: (Float) -> Unit,
+    onGainChange: (Float) -> Unit,
+    onReset: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VfSurface,
+        border = BorderStroke(1.dp, VfBorder)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "طبقة الصوت والنبرة (Pitch & Formant)",
+                    color = VfTextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp
+                )
+                Text(
+                    text = "إعادة ضبط",
+                    color = VfCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { onReset() }
+                )
+            }
+
+            StudioSlider(
+                label = "الطبقة (Pitch)",
+                valueText = "${formatSigned(config.pitchSemitones)} st",
+                value = config.pitchSemitones,
+                range = -12f..12f,
+                accent = VfCyan,
+                onValueChange = onPitchChange
+            )
+            StudioSlider(
+                label = "الخصائص الصوتية (Formant)",
+                valueText = formatSigned(config.formantShift * 100f) + "%",
+                value = config.formantShift,
+                range = -1f..1f,
+                accent = VfViolet,
+                onValueChange = onFormantChange
+            )
+            StudioSlider(
+                label = "مستوى الإخراج (Gain)",
+                valueText = "${formatSigned(config.gainDb)} dB",
+                value = config.gainDb,
+                range = -12f..12f,
+                accent = VfEmerald,
+                onValueChange = onGainChange
+            )
+        }
+    }
+}
+
+@Composable
+private fun EqRackCard(
+    bands: List<Float>,
+    onBandChange: (Int, Float) -> Unit
+) {
+    val labels = listOf("60Hz", "250Hz", "1kHz", "3.5kHz", "8kHz")
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VfSurface,
+        border = BorderStroke(1.dp, VfBorder)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "معادل الترددات (5-Band EQ)",
+                color = VfTextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
+            )
+            labels.forEachIndexed { idx, freq ->
+                val v = bands.getOrElse(idx) { 0f }
+                StudioSlider(
+                    label = freq,
+                    valueText = "${formatSigned(v)} dB",
+                    value = v,
+                    range = -12f..12f,
+                    accent = VfCyan,
+                    onValueChange = { onBandChange(idx, it) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdvancedFxCard(
+    expanded: Boolean,
+    config: VoiceConfig,
+    onToggleExpand: () -> Unit,
+    onUpdate: ((VoiceConfig) -> VoiceConfig) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VfSurface,
+        border = BorderStroke(1.dp, VfBorder)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleExpand() },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "المؤثرات والفلاتر المتقدمة (FX Rack)",
+                        color = VfTextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = "روبوت • صدى • كورس • راديو • همس • بوابة ضوضاء",
+                        color = VfTextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                Text(
+                    text = if (expanded) "إخفاء ▲" else "فتح ▼",
+                    color = VfCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier.padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HorizontalDivider(color = VfBorder)
+                    StudioSlider(
+                        label = "تردد الروبوت (Ring Mod)",
+                        valueText = "${config.robotFreqHz.roundToInt()} Hz",
+                        value = config.robotFreqHz,
+                        range = 0f..350f,
+                        accent = VfEmerald,
+                        onValueChange = { v -> onUpdate { it.copy(robotFreqHz = v, robotMix = if (v > 5f) maxOf(it.robotMix, 0.7f) else 0f) } }
+                    )
+                    StudioSlider(
+                        label = "تأخير الصدى (Echo)",
+                        valueText = "${config.echoDelayMs.roundToInt()} ms",
+                        value = config.echoDelayMs,
+                        range = 0f..400f,
+                        accent = VfViolet,
+                        onValueChange = { v -> onUpdate { it.copy(echoDelayMs = v, echoMix = if (v > 10f) maxOf(it.echoMix, 0.35f) else 0f, echoFeedback = if (v > 10f) maxOf(it.echoFeedback, 0.35f) else 0f) } }
+                    )
+                    StudioSlider(
+                        label = "عمق الكورس (Chorus)",
+                        valueText = "${(config.chorusMix * 100).roundToInt()}%",
+                        value = config.chorusMix,
+                        range = 0f..1f,
+                        accent = VfCyan,
+                        onValueChange = { v -> onUpdate { it.copy(chorusMix = v, chorusDepthMs = if (v > 0.02f) 7f else 0f) } }
+                    )
+                    StudioSlider(
+                        label = "تشبع الصوت (Drive)",
+                        valueText = "${(config.drive * 100).roundToInt()}%",
+                        value = config.drive,
+                        range = 0f..1f,
+                        accent = VfAmber,
+                        onValueChange = { v -> onUpdate { it.copy(drive = v) } }
+                    )
+                    StudioSlider(
+                        label = "تقطيع رقمي (Bitcrush)",
+                        valueText = "${config.bitcrushBits.roundToInt()} bit",
+                        value = config.bitcrushBits,
+                        range = 4f..16f,
+                        accent = VfAmber,
+                        onValueChange = { v -> onUpdate { it.copy(bitcrushBits = v) } }
+                    )
+                    StudioSlider(
+                        label = "بوابة الضوضاء (Noise Gate)",
+                        valueText = "${config.noiseGateDb.roundToInt()} dB",
+                        value = config.noiseGateDb,
+                        range = -80f..-15f,
+                        accent = VfEmerald,
+                        onValueChange = { v -> onUpdate { it.copy(noiseGateDb = v) } }
+                    )
+                    StudioSlider(
+                        label = "مزج التأثير (Wet Mix)",
+                        valueText = "${(config.wetMix * 100).roundToInt()}%",
+                        value = config.wetMix,
+                        range = 0f..1f,
+                        accent = VfCyan,
+                        onValueChange = { v -> onUpdate { it.copy(wetMix = v) } }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZeroLeakGuardCard(
+    config: VoiceConfig,
+    onToggleZeroLeak: () -> Unit,
+    onToggleBlockMr: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = VfSurface,
+        border = BorderStroke(1.dp, if (config.zeroLeak) VfCyan.copy(alpha = 0.45f) else VfBorder)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "حماية منع التسريب (Zero-Leak Guard)",
+                color = VfTextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
+            )
+
+            GuardSwitchRow(
+                title = "وضع الإغلاق الآمن (Fail-Closed)",
+                subtitle = "كتم الميكروفون بدلاً من تمرير صوتك الأصلي عند أي خطأ أو صيغة غير مدعومة",
+                checked = config.zeroLeak,
+                onToggle = onToggleZeroLeak
+            )
+            HorizontalDivider(color = VfBorder)
+            GuardSwitchRow(
+                title = "حظر MediaRecorder الخام",
+                subtitle = "يمنع التطبيقات من الالتفاف على هوك الصوت عبر MediaRecorder",
+                checked = config.blockMediaRecorder,
+                onToggle = onToggleBlockMr
+            )
+        }
+    }
+}
+
+@Composable
+private fun GuardSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onToggle: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onToggle() },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, color = VfTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = VfTextMuted, fontSize = 11.sp, lineHeight = 14.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = { onToggle() },
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = VfVoid,
+                checkedTrackColor = VfCyan
+            )
+        )
+    }
+}
+
+@Composable
+private fun CompactActionCard(
+    modifier: Modifier,
+    title: String,
+    subtitle: String,
+    iconRes: Int,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = VfSurface,
+        border = BorderStroke(1.dp, VfBorder),
+        onClick = onClick
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = ImageVector.vectorResource(iconRes),
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(24.dp)
+            )
+            Text(title, color = VfTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
+            Text(subtitle, color = VfTextMuted, fontSize = 11.sp, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun StudioSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    accent: Color,
+    onValueChange: (Float) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(label, color = VfTextSecondary, fontSize = 12.sp)
+            Text(valueText, color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = accent,
+                activeTrackColor = accent,
+                inactiveTrackColor = VfSurfaceHigh
+            )
+        )
+    }
+}
+
+private fun formatSigned(value: Float): String {
+    val rounded = (value * 10f).roundToInt() / 10f
+    return if (rounded > 0f) "+$rounded" else "$rounded"
+}
