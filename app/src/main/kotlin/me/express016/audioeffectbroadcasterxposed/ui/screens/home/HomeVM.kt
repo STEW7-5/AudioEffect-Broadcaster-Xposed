@@ -172,7 +172,7 @@ class HomeViewModel(
     }
 
     fun resetCustomParameters() {
-        updateVoiceConfig(immediatePersist = true) { it.withPreset(VoicePreset.SOFT_LIFT) }
+        updateVoiceConfig(immediatePersist = true) { it.withPreset(VoicePreset.FEMALE) }
     }
 
     private fun updateVoiceConfig(

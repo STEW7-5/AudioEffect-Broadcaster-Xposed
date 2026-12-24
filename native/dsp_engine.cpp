@@ -704,101 +704,126 @@ void VoiceDspEngine::applyPreset(VoiceConfigPacket& p, PresetId preset) {
 
     switch (preset) {
         case PresetId::NORMAL:
-            p.deRaspAmount = 0.25f;
-            p.deEssAmount = 0.30f;
-            p.hissCutAmount = 0.20f;
-            break;
-        case PresetId::SOFT_LIFT:
-            p.softLiftAmount = 0.52f;
-            p.formantShift = 0.20f;
-            p.eqBandsDb[0] = -2.0f;
-            p.eqBandsDb[1] = 1.2f;
-            p.eqBandsDb[3] = 1.5f;
-            p.eqBandsDb[4] = -1.5f;
-            p.deRaspAmount = 0.78f;
-            p.deEssAmount = 0.82f;
-            p.hissCutAmount = 0.58f;
-            p.gainDb = 1.2f;
-            break;
-        case PresetId::BRIGHT_CLEAN:
-            p.softLiftAmount = 0.85f;
-            p.formantShift = 0.35f;
-            p.eqBandsDb[0] = -3.0f;
-            p.eqBandsDb[1] = 0.8f;
-            p.eqBandsDb[3] = 2.0f;
-            p.eqBandsDb[4] = -1.0f;
-            p.deRaspAmount = 0.80f;
-            p.deEssAmount = 0.85f;
-            p.hissCutAmount = 0.52f;
-            p.gainDb = 1.5f;
-            break;
-        case PresetId::FEMALE:
-            p.pitchSemitones = 3.8f;
-            p.softLiftAmount = 0.22f;
-            p.formantShift = 0.55f;
-            p.eqBandsDb[0] = -4.0f;
+            // طبيعي نقي (~121.5 Hz) مع قص الهسيس عند 9.4kHz وتوضيح الكلام
+            p.eqBandsDb[0] = -1.5f;
             p.eqBandsDb[1] = -0.8f;
-            p.eqBandsDb[3] = 2.2f;
-            p.eqBandsDb[4] = -0.5f;
-            p.deRaspAmount = 0.82f;
-            p.deEssAmount = 0.88f;
-            p.hissCutAmount = 0.60f;
-            p.gainDb = 1.5f;
-            break;
-        case PresetId::BROADCAST:
-            p.pitchSemitones = -1.2f;
-            p.formantShift = -0.25f;
-            p.eqBandsDb[0] = 3.5f;
-            p.eqBandsDb[1] = 2.5f;
-            p.eqBandsDb[2] = -1.0f;
-            p.eqBandsDb[3] = 2.0f;
-            p.eqBandsDb[4] = 1.0f;
-            p.deRaspAmount = 0.60f;
-            p.deEssAmount = 0.72f;
-            p.hissCutAmount = 0.35f;
-            p.gainDb = 1.2f;
-            break;
-        case PresetId::DEEP:
-            p.pitchSemitones = -4.2f;
-            p.formantShift = -0.55f;
-            p.eqBandsDb[0] = 4.0f;
-            p.eqBandsDb[1] = 3.2f;
-            p.eqBandsDb[4] = -2.0f;
+            p.eqBandsDb[3] = 1.8f;
+            p.eqBandsDb[4] = -2.5f;
             p.deRaspAmount = 0.45f;
             p.deEssAmount = 0.55f;
-            p.hissCutAmount = 0.40f;
-            p.gainDb = 1.5f;
+            p.hissCutAmount = 0.58f;
+            p.gainDb = 0.8f;
+            break;
+        case PresetId::SOFT_LIFT:
+            // أرفع قليلاً (~140 Hz / +2.5 st) — رفع خفيف وطبيعي بدون أي شخيخ
+            p.pitchSemitones = 1.4f;
+            p.softLiftAmount = 0.32f; // +1.1st -> +2.5st total
+            p.formantShift = 0.25f;
+            p.eqBandsDb[0] = -3.0f;
+            p.eqBandsDb[1] = -1.5f;
+            p.eqBandsDb[2] = 0.5f;
+            p.eqBandsDb[3] = 2.4f;
+            p.eqBandsDb[4] = -3.5f;
+            p.deRaspAmount = 0.70f;
+            p.deEssAmount = 0.78f;
+            p.hissCutAmount = 0.70f;
+            p.gainDb = 1.4f;
+            break;
+        case PresetId::BRIGHT_CLEAN:
+            // أنثوي دافئ (~190 Hz / +7.7 st) — ناعم وهادئ ومناسب جداً للمكالمات
+            p.pitchSemitones = 7.2f;
+            p.softLiftAmount = 0.14f; // +0.5st -> +7.7st total
+            p.formantShift = 0.58f;
+            p.eqBandsDb[0] = -5.5f;
+            p.eqBandsDb[1] = -3.2f;
+            p.eqBandsDb[2] = 1.0f;
+            p.eqBandsDb[3] = 3.2f;
+            p.eqBandsDb[4] = -4.5f;
+            p.deRaspAmount = 0.78f;
+            p.deEssAmount = 0.85f;
+            p.hissCutAmount = 0.76f;
+            p.gainDb = 2.0f;
+            break;
+        case PresetId::FEMALE:
+            // أنثوي طبيعي (~204 Hz / +9.0 st) — معاير خصيصاً على بصمة صوتك 121.5Hz
+            p.pitchSemitones = 8.3f;
+            p.softLiftAmount = 0.20f; // +0.7st -> +9.0st total (~204Hz)
+            p.formantShift = 0.68f;
+            p.eqBandsDb[0] = -6.5f;
+            p.eqBandsDb[1] = -4.0f;
+            p.eqBandsDb[2] = 0.8f;
+            p.eqBandsDb[3] = 3.6f;
+            p.eqBandsDb[4] = -5.0f;
+            p.deRaspAmount = 0.80f;
+            p.deEssAmount = 0.88f;
+            p.hissCutAmount = 0.80f;
+            p.gainDb = 2.2f;
+            break;
+        case PresetId::BROADCAST:
+            // إذاعي دافئ (~110 Hz / -1.7 st)
+            p.pitchSemitones = -1.7f;
+            p.formantShift = -0.22f;
+            p.eqBandsDb[0] = 2.5f;
+            p.eqBandsDb[1] = 1.8f;
+            p.eqBandsDb[2] = -0.8f;
+            p.eqBandsDb[3] = 2.6f;
+            p.eqBandsDb[4] = -2.0f;
+            p.deRaspAmount = 0.60f;
+            p.deEssAmount = 0.74f;
+            p.hissCutAmount = 0.62f;
+            p.gainDb = 1.4f;
+            break;
+        case PresetId::DEEP:
+            // عميق وهادئ (~95 Hz / -4.3 st)
+            p.pitchSemitones = -4.3f;
+            p.formantShift = -0.52f;
+            p.eqBandsDb[0] = 3.5f;
+            p.eqBandsDb[1] = 2.4f;
+            p.eqBandsDb[3] = 1.2f;
+            p.eqBandsDb[4] = -3.5f;
+            p.deRaspAmount = 0.50f;
+            p.deEssAmount = 0.62f;
+            p.hissCutAmount = 0.65f;
+            p.gainDb = 1.8f;
             break;
         case PresetId::YOUTHFUL:
-            p.pitchSemitones = 1.5f;
-            p.softLiftAmount = 0.35f;
-            p.formantShift = 0.32f;
-            p.eqBandsDb[0] = -2.5f;
-            p.eqBandsDb[3] = 1.8f;
-            p.deRaspAmount = 0.72f;
-            p.deEssAmount = 0.78f;
-            p.hissCutAmount = 0.50f;
-            p.gainDb = 1.0f;
+            // شبابي خفيف (~167 Hz / +5.5 st)
+            p.pitchSemitones = 4.6f;
+            p.softLiftAmount = 0.26f; // +0.9st -> +5.5st total
+            p.formantShift = 0.44f;
+            p.eqBandsDb[0] = -4.2f;
+            p.eqBandsDb[1] = -2.2f;
+            p.eqBandsDb[2] = 0.6f;
+            p.eqBandsDb[3] = 2.8f;
+            p.eqBandsDb[4] = -4.0f;
+            p.deRaspAmount = 0.74f;
+            p.deEssAmount = 0.80f;
+            p.hissCutAmount = 0.74f;
+            p.gainDb = 1.6f;
             break;
         case PresetId::CHIPMUNK:
-            p.pitchSemitones = 8.2f;
-            p.formantShift = 0.75f;
-            p.eqBandsDb[0] = -4.5f;
-            p.eqBandsDb[3] = 2.8f;
-            p.deRaspAmount = 0.65f;
-            p.deEssAmount = 0.75f;
-            p.hissCutAmount = 0.55f;
-            p.gainDb = 1.5f;
+            p.pitchSemitones = 11.2f;
+            p.formantShift = 0.80f;
+            p.eqBandsDb[0] = -6.0f;
+            p.eqBandsDb[1] = -3.5f;
+            p.eqBandsDb[3] = 3.0f;
+            p.eqBandsDb[4] = -4.5f;
+            p.deRaspAmount = 0.72f;
+            p.deEssAmount = 0.82f;
+            p.hissCutAmount = 0.78f;
+            p.gainDb = 2.0f;
             break;
         case PresetId::HELIUM:
-            p.pitchSemitones = 11.0f;
-            p.formantShift = 0.88f;
-            p.eqBandsDb[0] = -6.0f;
-            p.eqBandsDb[3] = 3.2f;
-            p.deRaspAmount = 0.60f;
-            p.deEssAmount = 0.78f;
-            p.hissCutAmount = 0.55f;
-            p.gainDb = 2.0f;
+            p.pitchSemitones = 12.0f;
+            p.formantShift = 0.90f;
+            p.eqBandsDb[0] = -7.0f;
+            p.eqBandsDb[1] = -4.0f;
+            p.eqBandsDb[3] = 3.4f;
+            p.eqBandsDb[4] = -4.5f;
+            p.deRaspAmount = 0.70f;
+            p.deEssAmount = 0.84f;
+            p.hissCutAmount = 0.78f;
+            p.gainDb = 2.2f;
             break;
         case PresetId::ROBOT:
             p.pitchSemitones = -1.0f;

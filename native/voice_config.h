@@ -129,15 +129,16 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.magic = kConfigMagic;
     p.version = kConfigVersion;
     p.flags = kFlagZeroLeak | kFlagVocalPolish;
-    p.presetId = static_cast<uint32_t>(PresetId::SOFT_LIFT);
+    p.presetId = static_cast<uint32_t>(PresetId::FEMALE);
     p.sequence = 1;
-    p.pitchSemitones = 0.0f;
-    p.formantShift = 0.20f;
-    p.eqBandsDb[0] = -2.0f;
-    p.eqBandsDb[1] = 1.2f;
-    p.eqBandsDb[2] = 0.0f;
-    p.eqBandsDb[3] = 1.5f;
-    p.eqBandsDb[4] = -1.5f;
+    // Calibrated specifically for F0 median = 121.5Hz, heavy 180-650Hz body, 9.4kHz hiss peak
+    p.pitchSemitones = 8.3f;
+    p.formantShift = 0.68f;
+    p.eqBandsDb[0] = -6.5f;
+    p.eqBandsDb[1] = -4.0f;
+    p.eqBandsDb[2] = 0.8f;
+    p.eqBandsDb[3] = 3.6f;
+    p.eqBandsDb[4] = -5.0f;
     p.robotFreqHz = 0.0f;
     p.robotMix = 0.0f;
     p.echoDelayMs = 0.0f;
@@ -156,12 +157,12 @@ inline VoiceConfigPacket makeDefaultConfig() {
     p.whisperMix = 0.0f;
     p.subOctaveMix = 0.0f;
     p.noiseGateDb = -80.0f;
-    p.gainDb = 1.2f;
+    p.gainDb = 2.2f;
     p.wetMix = 1.0f;
-    p.softLiftAmount = 0.52f;
-    p.deRaspAmount = 0.78f;
-    p.deEssAmount = 0.82f;
-    p.hissCutAmount = 0.58f;
+    p.softLiftAmount = 0.20f; // +0.7st -> total +9.0st (~204Hz natural female!)
+    p.deRaspAmount = 0.80f;
+    p.deEssAmount = 0.88f;
+    p.hissCutAmount = 0.80f;  // cuts dominant 9.4kHz hiss peak smoothly
     p.checksum = computeConfigChecksum(p);
     return p;
 }

@@ -16,12 +16,13 @@ data class VoiceConfig(
     val vocalPolishEnabled: Boolean = true,
     val micHookEnabled: Boolean = true,
     val playbackHookEnabled: Boolean = true,
-    val preset: VoicePreset = VoicePreset.SOFT_LIFT,
+    val preset: VoicePreset = VoicePreset.FEMALE,
     val sequence: Int = 1,
 
-    val pitchSemitones: Float = 0f,
-    val formantShift: Float = 0.20f,
-    val eqBandsDb: List<Float> = listOf(-2f, 1.2f, 0f, 1.5f, -1.5f),
+    // Calibrated specifically to user's raw voice fingerprint (F0=121.5Hz, 9.4kHz hiss peak)
+    val pitchSemitones: Float = 8.3f,
+    val formantShift: Float = 0.68f,
+    val eqBandsDb: List<Float> = listOf(-6.5f, -4.0f, 0.8f, 3.6f, -5.0f),
 
     val robotFreqHz: Float = 0f,
     val robotMix: Float = 0f,
@@ -48,14 +49,14 @@ data class VoiceConfig(
     val subOctaveMix: Float = 0f,
 
     val noiseGateDb: Float = -80f,
-    val gainDb: Float = 1.2f,
+    val gainDb: Float = 2.2f,
     val wetMix: Float = 1f,
 
     // Dedicated Natural Lift & Anti-Rasp / Anti-Hiss Polish System
-    val softLiftAmount: Float = 0.52f, // 0..1 -> adds silky +0..+3.5st gentle lift
-    val deRaspAmount: Float = 0.78f,   // 0..1 -> removes throat rasp / harshness (~2.1kHz)
-    val deEssAmount: Float = 0.82f,    // 0..1 -> dynamic sibilance & hiss ducking (~6.2kHz)
-    val hissCutAmount: Float = 0.58f,  // 0..1 -> smooth anti-fizz low-pass ceiling
+    val softLiftAmount: Float = 0.20f, // +0.7st -> total +9.0st (~204Hz natural female)
+    val deRaspAmount: Float = 0.80f,
+    val deEssAmount: Float = 0.88f,
+    val hissCutAmount: Float = 0.80f,  // cuts dominant 9.4kHz hiss peak smoothly
 ) {
     fun flags(): Int {
         var f = 0
@@ -209,83 +210,87 @@ data class VoiceConfig(
 
         return when (newPreset) {
             VoicePreset.NORMAL -> base.copy(
-                deRaspAmount = 0.25f,
-                deEssAmount = 0.30f,
-                hissCutAmount = 0.20f
-            )
-            VoicePreset.SOFT_LIFT -> base.copy(
-                softLiftAmount = 0.52f,
-                formantShift = 0.20f,
-                eqBandsDb = listOf(-2f, 1.2f, 0f, 1.5f, -1.5f),
-                deRaspAmount = 0.78f,
-                deEssAmount = 0.82f,
-                hissCutAmount = 0.58f,
-                gainDb = 1.2f
-            )
-            VoicePreset.BRIGHT_CLEAN -> base.copy(
-                softLiftAmount = 0.85f,
-                formantShift = 0.35f,
-                eqBandsDb = listOf(-3f, 0.8f, 0f, 2f, -1f),
-                deRaspAmount = 0.80f,
-                deEssAmount = 0.85f,
-                hissCutAmount = 0.52f,
-                gainDb = 1.5f
-            )
-            VoicePreset.FEMALE -> base.copy(
-                pitchSemitones = 3.8f,
-                softLiftAmount = 0.22f,
-                formantShift = 0.55f,
-                eqBandsDb = listOf(-4f, -0.8f, 0f, 2.2f, -0.5f),
-                deRaspAmount = 0.82f,
-                deEssAmount = 0.88f,
-                hissCutAmount = 0.60f,
-                gainDb = 1.5f
-            )
-            VoicePreset.BROADCAST -> base.copy(
-                pitchSemitones = -1.2f,
-                formantShift = -0.25f,
-                eqBandsDb = listOf(3.5f, 2.5f, -1f, 2f, 1f),
-                deRaspAmount = 0.60f,
-                deEssAmount = 0.72f,
-                hissCutAmount = 0.35f,
-                gainDb = 1.2f
-            )
-            VoicePreset.DEEP -> base.copy(
-                pitchSemitones = -4.2f,
-                formantShift = -0.55f,
-                eqBandsDb = listOf(4f, 3.2f, 0f, 0f, -2f),
+                eqBandsDb = listOf(-1.5f, -0.8f, 0f, 1.8f, -2.5f),
                 deRaspAmount = 0.45f,
                 deEssAmount = 0.55f,
-                hissCutAmount = 0.40f,
-                gainDb = 1.5f
+                hissCutAmount = 0.58f,
+                gainDb = 0.8f
+            )
+            VoicePreset.SOFT_LIFT -> base.copy(
+                pitchSemitones = 1.4f,
+                softLiftAmount = 0.32f,
+                formantShift = 0.25f,
+                eqBandsDb = listOf(-3.0f, -1.5f, 0.5f, 2.4f, -3.5f),
+                deRaspAmount = 0.70f,
+                deEssAmount = 0.78f,
+                hissCutAmount = 0.70f,
+                gainDb = 1.4f
+            )
+            VoicePreset.BRIGHT_CLEAN -> base.copy(
+                pitchSemitones = 7.2f,
+                softLiftAmount = 0.14f,
+                formantShift = 0.58f,
+                eqBandsDb = listOf(-5.5f, -3.2f, 1.0f, 3.2f, -4.5f),
+                deRaspAmount = 0.78f,
+                deEssAmount = 0.85f,
+                hissCutAmount = 0.76f,
+                gainDb = 2.0f
+            )
+            VoicePreset.FEMALE -> base.copy(
+                pitchSemitones = 8.3f,
+                softLiftAmount = 0.20f,
+                formantShift = 0.68f,
+                eqBandsDb = listOf(-6.5f, -4.0f, 0.8f, 3.6f, -5.0f),
+                deRaspAmount = 0.80f,
+                deEssAmount = 0.88f,
+                hissCutAmount = 0.80f,
+                gainDb = 2.2f
+            )
+            VoicePreset.BROADCAST -> base.copy(
+                pitchSemitones = -1.7f,
+                formantShift = -0.22f,
+                eqBandsDb = listOf(2.5f, 1.8f, -0.8f, 2.6f, -2.0f),
+                deRaspAmount = 0.60f,
+                deEssAmount = 0.74f,
+                hissCutAmount = 0.62f,
+                gainDb = 1.4f
+            )
+            VoicePreset.DEEP -> base.copy(
+                pitchSemitones = -4.3f,
+                formantShift = -0.52f,
+                eqBandsDb = listOf(3.5f, 2.4f, 0f, 1.2f, -3.5f),
+                deRaspAmount = 0.50f,
+                deEssAmount = 0.62f,
+                hissCutAmount = 0.65f,
+                gainDb = 1.8f
             )
             VoicePreset.YOUTHFUL -> base.copy(
-                pitchSemitones = 1.5f,
-                softLiftAmount = 0.35f,
-                formantShift = 0.32f,
-                eqBandsDb = listOf(-2.5f, 0f, 0f, 1.8f, 0f),
-                deRaspAmount = 0.72f,
-                deEssAmount = 0.78f,
-                hissCutAmount = 0.50f,
-                gainDb = 1f
+                pitchSemitones = 4.6f,
+                softLiftAmount = 0.26f,
+                formantShift = 0.44f,
+                eqBandsDb = listOf(-4.2f, -2.2f, 0.6f, 2.8f, -4.0f),
+                deRaspAmount = 0.74f,
+                deEssAmount = 0.80f,
+                hissCutAmount = 0.74f,
+                gainDb = 1.6f
             )
             VoicePreset.CHIPMUNK -> base.copy(
-                pitchSemitones = 8.2f,
-                formantShift = 0.75f,
-                eqBandsDb = listOf(-4.5f, 0f, 0f, 2.8f, 0f),
-                deRaspAmount = 0.65f,
-                deEssAmount = 0.75f,
-                hissCutAmount = 0.55f,
-                gainDb = 1.5f
+                pitchSemitones = 11.2f,
+                formantShift = 0.80f,
+                eqBandsDb = listOf(-6.0f, -3.5f, 0f, 3.0f, -4.5f),
+                deRaspAmount = 0.72f,
+                deEssAmount = 0.82f,
+                hissCutAmount = 0.78f,
+                gainDb = 2.0f
             )
             VoicePreset.HELIUM -> base.copy(
-                pitchSemitones = 11f,
-                formantShift = 0.88f,
-                eqBandsDb = listOf(-6f, 0f, 0f, 3.2f, 0f),
-                deRaspAmount = 0.60f,
-                deEssAmount = 0.78f,
-                hissCutAmount = 0.55f,
-                gainDb = 2f
+                pitchSemitones = 12.0f,
+                formantShift = 0.90f,
+                eqBandsDb = listOf(-7.0f, -4.0f, 0f, 3.4f, -4.5f),
+                deRaspAmount = 0.70f,
+                deEssAmount = 0.84f,
+                hissCutAmount = 0.78f,
+                gainDb = 2.2f
             )
             VoicePreset.ROBOT -> base.copy(
                 pitchSemitones = -1f,
@@ -508,10 +513,10 @@ data class VoiceConfig(
                     vocalPolishEnabled = obj.optBoolean("vocalPolishEnabled", true),
                     micHookEnabled = obj.optBoolean("micHookEnabled", true),
                     playbackHookEnabled = obj.optBoolean("playbackHookEnabled", true),
-                    preset = VoicePreset.fromId(obj.optInt("preset", VoicePreset.SOFT_LIFT.id)),
+                    preset = VoicePreset.fromId(obj.optInt("preset", VoicePreset.FEMALE.id)),
                     sequence = obj.optInt("sequence", 1),
-                    pitchSemitones = obj.optDouble("pitchSemitones", 0.0).toFloat(),
-                    formantShift = obj.optDouble("formantShift", 0.2).toFloat(),
+                    pitchSemitones = obj.optDouble("pitchSemitones", 8.3).toFloat(),
+                    formantShift = obj.optDouble("formantShift", 0.68).toFloat(),
                     eqBandsDb = eq,
                     robotFreqHz = obj.optDouble("robotFreqHz", 0.0).toFloat(),
                     robotMix = obj.optDouble("robotMix", 0.0).toFloat(),
